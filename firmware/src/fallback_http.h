@@ -8,6 +8,7 @@ struct FallbackHttpResult {
     int status = 0;
     uint32_t generation = 0;
     uint8_t tryvohaStates[24] = {};
+    bool sourceTime = false; // updatedAt is the last confirmed source poll, not legacy updated_at.
     time_t updatedAt = 0;
 };
 

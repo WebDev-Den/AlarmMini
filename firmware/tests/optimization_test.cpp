@@ -80,6 +80,7 @@ struct Pixels {
 } strip;
 static LedFrameCache<MAX_LEDS * 3U> gLedFrameCache;
 #include "optimization_under_test.h"
+#include "led_runtime_test.h"
 
 static std::string currentJson() {
     DynamicJsonDocument doc(CONFIG_JSON_CAPACITY);
@@ -194,5 +195,6 @@ int main() {
         ledsShowIfChanged(); assert(strip.shows == i + 3);
     }
     ledsShowIfChanged(true); assert(strip.shows == 1003);
+    ledTest::run();
     std::printf("PASS optimization: UART byte/CRC/chunk parity, HTTP %zu bytes / %zu writes + short/failing clients, legacy migration peak %zu bytes, LED changed/steady/rollover\n", expected.size(), normalCalls, migrationPeak);
 }

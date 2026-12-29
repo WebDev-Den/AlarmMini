@@ -35,6 +35,9 @@ jobs:
       - name: Build ESP8266 firmware
         run: pio run -e esp8266
 
+      - name: Check ESP8266 static DRAM budget
+        run: python tests/esp8266_memory_test.py
+
       - name: Build ESP8266 filesystem image
         run: pio run -t buildfs -e esp8266
 
@@ -45,6 +48,7 @@ jobs:
         run: |
           python tests/storage_fault_injection.py
           python tests/runtime_regressions.py
+          python tests/uart_memory_test.py
           python tests/wifi_runtime_test.py
           python tests/optimization_test.py
 

@@ -40,17 +40,13 @@ def main():
     if not json_header:
         raise SystemExit("Install the firmware PlatformIO dependencies first")
 
-    body = alerts[alerts.index("AlertState gAlerts["):alerts.index("// PubSubClient's timeout")]
-    body += alerts[alerts.index("class MqttWiFiClient"):alerts.index("static MqttWiFiClient _mqttWifi;")]
-    for name in ["_mqttResolvedIp", "_mqttHasResolvedIp", "_mqttLastDnsLogAt", "_mqttLastDnsResolveAt", "MQTT_DNS_REFRESH_MS"]:
-        body += re.search(r"(?m)^static [^\n]*\b" + name + r"\b[^\n]*", alerts).group() + "\n"
-    body += alerts[alerts.index("struct MqttDnsQuery"):alerts.index("static void _rebuildEffectiveAlerts();")]
-    body += alerts[alerts.index("static constexpr char MQTT_SNAPSHOT_PATH"):alerts.index("// Persistent callback storage")]
-    body += "\nstatic constexpr unsigned MQTT_MAX_PAYLOAD_BYTES = 1024;\nstatic void _rebuildEffectiveAlerts();\n"
-    for name in ["_saveMqttSnapshot", "_loadMqttSnapshot", "_mqttSnapshotTick", "_formatLogClock",
-                 "_applyEffectiveAlerts", "_rebuildEffectiveAlerts", "_mqttCallback",
-                 "alertsMqttFresh", "alertsDataFresh", "alertsDataSource", "alertsFallbackTick"]:
-        body += definition(alerts, name) + "\n"
+    pubsub = os.environ.get("PUBSUBCLIENT_SRC")
+    mqtt_src = Path(pubsub) if pubsub else next((firmware / ".pio/libdeps").glob("*/PubSubClient/src"), None)
+    if not mqtt_src or not (mqtt_src / "PubSubClient.cpp").is_file():
+        raise SystemExit("Install PubSubClient 2.8.0 or point PUBSUBCLIENT_SRC at its src directory")
+
+    # Compile all alerts logic, including the socket adapter and watchdog.
+    body = alerts[alerts.index("AlertState gAlerts["):] + "\n"
 
     body += "\nnamespace uartcfg {\n"
     body += uart[uart.index("constexpr size_t UART_LINE_MAX"):uart.index("inline int hexNibble")]
@@ -69,7 +65,9 @@ def main():
         build = Path(temp)
         (build / "Arduino.h").write_text('#include "storage_test_platform.h"\n')
         (build / "runtime_under_test.h").write_text(body, encoding="utf-8")
-        include = [build, tests, firmware / "src", json_header.parent]
+        for header in ("Client.h", "Stream.h", "IPAddress.h"):
+            (build / header).touch()  # Host types are defined before PubSubClient.cpp.
+        include = [build, tests, firmware / "src", json_header.parent, mqtt_src]
         executable = build / "runtime-tests.exe"
         if os.name == "nt":
             base = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)"))
@@ -87,6 +85,7 @@ def main():
                 raise SystemExit("g++ or clang++ is required")
             subprocess.run([compiler, "-m32", "-std=c++17", *[f"-I{p}" for p in include],
                             str(tests / "runtime_regressions.cpp"), "-o", str(executable)], cwd=build, check=True)
+        subprocess.run([str(executable), "--mqtt"], cwd=build, check=True, timeout=15)
         subprocess.run([str(executable), *sys.argv[1:]], cwd=build, check=True)
 
 

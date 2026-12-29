@@ -24,8 +24,10 @@ bool gUsingFallbackSnapshot         = false;
 bool gUsingHttpFallback             = false;
 bool gUsingTryvohaFallback          = false;
 time_t gTryvohaUpdatedAt            = 0;
+static bool gTryvohaSourceTime = false;
 int gTryvohaHttpStatus              = 0;
 unsigned long gLastFallbackSuccessAt = 0;
+static bool gFallbackLeaseValid = false;
 uint32_t gFallbackRequests = 0;
 uint32_t gFallbackErrors = 0;
 int gFallbackHttpStatus = 0;
@@ -46,8 +48,20 @@ unsigned long gLastMqttMessageAt = 0;
 // total packet processing too, so a stalled/slow broker cannot monopolize loop().
 class MqttWiFiClient : public WiFiClient {
 public:
-    void beginOperation() { _startedAt = millis(); _bounded = true; }
+    void beginOperation() { _startedAt = millis(); _bounded = true; _packetHeader = -1; }
     void endOperation() { _bounded = false; }
+    // PubSubClient 2.8.0 reads at most one packet per loop(), byte by byte,
+    // and does not pass RETAIN to its synchronous callback. Capture only the
+    // first byte; never consume extra bytes or inspect private library buffers.
+    using WiFiClient::read;
+    int read() override {
+        const int value = WiFiClient::read();
+        if (_packetHeader < 0) _packetHeader = value;
+        return value;
+    }
+    bool retainedPublish() const {
+        return _bounded && (_packetHeader & 0xF1) == 0x31; // PUBLISH + RETAIN, any QoS/DUP
+    }
     int available() override {
         if (_bounded && millis() - _startedAt >= 1500UL) {
             WiFiClient::stop();
@@ -65,6 +79,7 @@ public:
 private:
     unsigned long _startedAt = 0;
     bool _bounded = false;
+    int16_t _packetHeader = -1;
 };
 
 static MqttWiFiClient _mqttWifi;
@@ -76,7 +91,6 @@ static unsigned long _transportDownSince = 0;
 static unsigned long _transportStableSince = 0;
 static constexpr unsigned long INTERNET_CHECK_INTERVAL_MS = 60000UL;
 static constexpr unsigned long AUTONOMOUS_HEALTH_INTERVAL_MS = 60000UL;
-static constexpr unsigned long MQTT_STATUS_REFRESH_INTERVAL_MS = 60000UL;
 static constexpr unsigned long MQTT_STALE_RECONNECT_MS = 10UL * 60UL * 1000UL;
 static constexpr unsigned long STARTUP_FAST_CHECK_WINDOW_MS = 60000UL;
 static constexpr unsigned long STARTUP_INTERNET_CHECK_INTERVAL_MS = 15000UL;
@@ -96,8 +110,8 @@ static unsigned long _mqttLastDnsLogAt = 0;
 static IPAddress _mqttResolvedIp;
 static bool _mqttHasResolvedIp = false;
 static unsigned long _autonomousLastHealthAt = 0;
-static unsigned long _mqttLastStatusRefreshAt = 0;
-static unsigned long _mqttLastStaleReconnectAt = 0;
+static unsigned long _mqttSubscribedAt = 0;
+static bool _mqttHasLiveMessage = false; // millis() == 0 is a valid arrival time.
 static constexpr char MQTT_SNAPSHOT_PATH[] = "/mqtt_snapshot.json";
 static bool _mqttSnapshotLoadedOnce = false;
 static bool _mqttSnapshotDirty = false;
@@ -284,7 +298,9 @@ static void _applyEffectiveAlerts(const AlertState* nextStates) {
         AlertState next = nextStates[i];
         if (next != gAlerts[i]) {
             gAlertsChanged = true;
-            gRegionStateChangedAt[i] = now;
+            // Zero means settled to the renderer. At the exact wrap tick,
+            // start one millisecond earlier instead of dropping the transition.
+            gRegionStateChangedAt[i] = now ? now : ~0UL;
         }
         gAlerts[i] = next;
     }
@@ -295,6 +311,10 @@ static void _rebuildEffectiveAlerts() {
 }
 
 void _mqttCallback(char* topic, byte* payload, unsigned int length) {
+    // A subscription replay has no verifiable age. Keep the previous state
+    // and reserve until a live publication, even if its bytes are identical.
+    if (_mqttWifi.retainedPublish()) return;
+
     if (length == 0 || length > MQTT_MAX_PAYLOAD_BYTES) {
         gMqttPayloadErrors++;
         LOG_WARN(LOG_CAT_MQTT, "Payload size %u is out of safe bounds", length);
@@ -344,6 +364,7 @@ void _mqttCallback(char* topic, byte* payload, unsigned int length) {
     gUsingTryvohaFallback = false;
     gMqttMessagesReceived++;
     gLastMqttMessageAt = millis();
+    _mqttHasLiveMessage = true;
     _mqttSnapshotDirty = _mqttSnapshotDirty || !_mqttSnapshotSaved;
     LOG_INFO(LOG_CAT_MQTT, "Received %d states%s",
              (int)arr.size(), gAlertsChanged ? " (changed)" : "");
@@ -407,6 +428,10 @@ bool _mqttConnect() {
     if (ok) {
         // A new connection must receive a payload before replacing the reserve.
         gLastMqttMessageAt = 0;
+        _mqttHasLiveMessage = false;
+        gMqttDataStale = true;
+        // Subscribe once per connection. Periodic SUBSCRIBE requests replay
+        // the broker's retained map even when the publisher has gone silent.
         const char* t = strlen(gConfig.mqttTopic) ? gConfig.mqttTopic : DEFAULT_MQTT_TOPIC;
         if (!_mqtt.subscribe(t, 1)) {
             gMqttSubscriptionRefreshFailures++;
@@ -416,11 +441,11 @@ bool _mqttConnect() {
             gMqttConnected = false;
             return false;
         }
+        _mqttSubscribedAt = millis();
         gMqttConnected = true;
         gMqttReconnectSuccess++;
         _mqttReconnectDelay = 2000;
         _transportDownSince = 0;
-        _mqttLastStatusRefreshAt = millis();
         LOG_INFO(LOG_CAT_MQTT, "Connected, topic: '%s'", t);
     } else {
         gMqttConnected = false;
@@ -438,51 +463,31 @@ bool _mqttConnect() {
     return ok;
 }
 
-static bool _mqttRefreshStatusSubscription(unsigned long now) {
-    if (!_mqtt.connected() || !strlen(gConfig.mqttHost)) {
-        return false;
+static void _mqttConnectionLost() {
+    gMqttDataStale = gFetchOk;
+    if (gMqttConnected) {
+        gMqttConnected = false;
+        gMqttDisconnectEvents++;
+        LOG_WARN(LOG_CAT_MQTT, "Connection lost, keeping last alert state");
     }
-    if (now - _mqttLastStatusRefreshAt < MQTT_STATUS_REFRESH_INTERVAL_MS) {
-        return true;
-    }
-    _mqttLastStatusRefreshAt = now;
-
-    const char* t = strlen(gConfig.mqttTopic) ? gConfig.mqttTopic : DEFAULT_MQTT_TOPIC;
-    // Re-subscribing delivers retained state without an unsubscribe delivery gap.
-    if (_mqtt.subscribe(t, 1)) {
-        gMqttSubscriptionRefreshes++;
-        LOG_INFO(LOG_CAT_MQTT, "Subscription refreshed: '%s'", t);
-        return true;
-    }
-
-    gMqttSubscriptionRefreshFailures++;
-    LOG_WARN(LOG_CAT_MQTT, "Subscription refresh failed, forcing reconnect");
-    _mqtt.disconnect();
-    _mqttWifi.stop();
-    gMqttConnected = false;
-    _mqttLastReconnect = 0;
-    _mqttReconnectDelay = 2000;
-    return false;
 }
 
 static void _mqttStaleWatchdogTick(unsigned long now) {
-    if (!_mqtt.connected() || !gFetchOk || gLastMqttMessageAt == 0) {
-        gMqttDataStale = gUsingFallbackSnapshot || (gFetchOk && !_mqtt.connected());
+    if (!_mqtt.connected()) {
+        _mqttConnectionLost();
         return;
     }
 
-    const unsigned long age = now - gLastMqttMessageAt;
-    gMqttDataStale = age > MQTT_STALE_RECONNECT_MS;
-    if (!gMqttDataStale) {
-        return;
-    }
-    if (now - _mqttLastStaleReconnectAt < MQTT_STALE_RECONNECT_MS) {
+    // Each subscription gets its own full recovery interval, including when
+    // the broker never delivers a first live packet. This is not fresh data.
+    const unsigned long age = now - (_mqttHasLiveMessage ? gLastMqttMessageAt : _mqttSubscribedAt);
+    gMqttDataStale = !_mqttHasLiveMessage || age >= fallbackContract::FRESH_MS;
+    if (age <= MQTT_STALE_RECONNECT_MS) {
         return;
     }
 
-    _mqttLastStaleReconnectAt = now;
     gMqttStaleReconnects++;
-    LOG_WARN(LOG_CAT_MQTT, "No MQTT payload for %lus, forcing reconnect",
+    LOG_WARN(LOG_CAT_MQTT, "No live MQTT payload for %lus, forcing reconnect",
              (unsigned long)(age / 1000UL));
     _mqtt.disconnect();
     _mqttWifi.stop();
@@ -585,7 +590,9 @@ void alertsHandle() {
         _mqttWifi.beginOperation();
         _mqtt.loop();
         _mqttWifi.endOperation();
-        const unsigned long loopElapsed = millis() - loopStartedAt;
+        // The callback may have timestamped a live message during loop().
+        now = millis();
+        const unsigned long loopElapsed = now - loopStartedAt;
         if (loopElapsed > MQTT_LOOP_GUARD_MS) {
             LOG_WARN(LOG_CAT_MQTT, "MQTT loop took %lums", loopElapsed);
         }
@@ -596,18 +603,12 @@ void alertsHandle() {
             gMqttConnected = false;
             _mqttLastReconnect = now;
         }
-        _mqttRefreshStatusSubscription(now);
         _mqttStaleWatchdogTick(now);
         yield();
         return;
     }
 
-    if (gMqttConnected) {
-        gMqttConnected = false;
-        gMqttDisconnectEvents++;
-        LOG_WARN(LOG_CAT_MQTT, "Connection lost, keeping last alert state");
-    }
-
+    _mqttConnectionLost();
     if (!strlen(gConfig.mqttHost))
     {
         yield();
@@ -666,22 +667,23 @@ void alertsAutonomousHealthTick()
 }
 
 bool alertsMqttFresh(unsigned long now) {
-    return gMqttConnected && !gUsingHttpFallback && gLastMqttMessageAt != 0 &&
+    return gMqttConnected && !gUsingHttpFallback && _mqttHasLiveMessage &&
         now - gLastMqttMessageAt < fallbackContract::FRESH_MS && !gUsingFallbackSnapshot;
 }
 
 bool alertsDataFresh() {
     const unsigned long now = millis();
-    return alertsMqttFresh(now) || (gUsingHttpFallback &&
-        (gUsingTryvohaFallback ? tryvoha::fresh(gTryvohaUpdatedAt, time(nullptr)) : gConfig.fallbackUrl[0] != 0) &&
-        gLastFallbackSuccessAt != 0 && now - gLastFallbackSuccessAt < fallbackContract::FRESH_MS);
+    return alertsMqttFresh(now) || (gUsingHttpFallback && gFallbackLeaseValid &&
+        (gUsingTryvohaFallback ? tryvoha::fresh(gTryvohaUpdatedAt, time(nullptr), gTryvohaSourceTime)
+                               : gConfig.fallbackUrl[0] != 0) &&
+        now - gLastFallbackSuccessAt < fallbackContract::FRESH_MS);
 }
 
 const char *alertsDataSource() {
     if (gUsingFallbackSnapshot) return "saved";
     if (gUsingTryvohaFallback) return "tryvoha";
     if (gUsingHttpFallback) return "http";
-    return gLastMqttMessageAt ? "mqtt" : "none";
+    return _mqttHasLiveMessage ? "mqtt" : "none";
 }
 
 void alertsFallbackTick() {
@@ -691,27 +693,32 @@ void alertsFallbackTick() {
     static unsigned long lastAttemptAt = 0, lastTryvohaAttemptAt = 0;
     static bool attempted = false, tryvohaAttempted = false, tryvohaFailed = false;
     const unsigned long now = millis();
+    // Latch expiry even offline: a full timer cycle must never revive a map.
+    if (now - gLastFallbackSuccessAt >= fallbackContract::FRESH_MS) gFallbackLeaseValid = false;
     if (strcmp(configuredUrl, gConfig.fallbackUrl) != 0 || strcmp(configuredToken, gConfig.fallbackToken) != 0) {
         snprintf(configuredUrl, sizeof(configuredUrl), "%s", gConfig.fallbackUrl);
         snprintf(configuredToken, sizeof(configuredToken), "%s", gConfig.fallbackToken);
         ++generation;
-        if (!gUsingTryvohaFallback) gLastFallbackSuccessAt = 0;
+        if (!gUsingTryvohaFallback) gFallbackLeaseValid = false;
         attempted = false;
     }
     FallbackHttpResult response;
     if (fallbackHttpTakeResult(response) && response.generation == generation &&
         ((configuredUrl[0] && strcmp(response.url, configuredUrl) == 0) || strcmp(response.url, tryvoha::URL) == 0)) {
         const bool isTryvoha = strcmp(response.url, tryvoha::URL) == 0;
+        // A valid response can expire while queued for the main loop.
+        if (isTryvoha && response.status == 200 &&
+            !tryvoha::fresh(response.updatedAt, time(nullptr), response.sourceTime)) response.status = -1007;
         if (isTryvoha) gTryvohaHttpStatus = response.status;
         else gFallbackHttpStatus = response.status;
         AlertState states[REGIONS_COUNT];
         bool valid = false;
         if (response.status == 200) {
-            if (isTryvoha && tryvoha::fresh(response.updatedAt, time(nullptr))) {
+            if (isTryvoha) {
                 memcpy(states, response.tryvohaStates, sizeof(response.tryvohaStates));
                 states[24] = gMqttAlerts[24]; // No Crimea data: retain its last known state.
                 valid = true;
-            } else if (!isTryvoha) valid = fallbackContract::parseStates(response.body, states, REGIONS_COUNT);
+            } else valid = fallbackContract::parseStates(response.body, states, REGIONS_COUNT);
         }
         if (isTryvoha) tryvohaFailed = !valid;
         if (valid) {
@@ -726,8 +733,12 @@ void alertsFallbackTick() {
                 gUsingFallbackSnapshot = false;
                 gUsingHttpFallback = true;
                 gUsingTryvohaFallback = isTryvoha;
-                if (isTryvoha) gTryvohaUpdatedAt = response.updatedAt;
+                if (isTryvoha) {
+                    gTryvohaUpdatedAt = response.updatedAt;
+                    gTryvohaSourceTime = response.sourceTime;
+                }
                 gLastFallbackSuccessAt = now;
+                gFallbackLeaseValid = true;
                 _mqttSnapshotDirty = _mqttSnapshotDirty || !_mqttSnapshotSaved;
             }
         } else {

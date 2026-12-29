@@ -24,6 +24,13 @@ static bool gInternetOfflineTracked = false;
 
 bool gCalibrationActive = false;
 int  gCalibrationIndex = -1;
+static constexpr unsigned long CALIBRATION_IDLE_MS = 120000UL;
+static unsigned long gCalibrationLastStepAt = 0;
+
+static void endCalibration() {
+    gCalibrationActive = false;
+    gCalibrationIndex = -1;
+}
 
 bool isNightMode() {
     if (!gConfig.night.enabled) return false;
@@ -278,7 +285,7 @@ uint32_t retainedStateColorForLed(int ledIndex, bool night, unsigned long now, c
         now - gRegionStateChangedAt[region] < ALERT_CLEAR_HOLD_MS;
 
     if (alertState) {
-        unsigned long elapsed = gRegionStateChangedAt[region] > 0 ? now - gRegionStateChangedAt[region] : 0;
+        unsigned long elapsed = gRegionStateChangedAt[region] > 0 ? now - gRegionStateChangedAt[region] : ALERT_CLEAR_HOLD_MS;
         return fixedAlertClearColor(alertColor, night, elapsed, true, logicalIndex, logicalCount, offlineCfg.maxBrightness);
     }
 
@@ -352,7 +359,7 @@ void renderAlertClearState(bool night) {
 
         uint32_t color = 0;
         if (alertState) {
-            unsigned long elapsed = gRegionStateChangedAt[region] > 0 ? now - gRegionStateChangedAt[region] : 0;
+            unsigned long elapsed = gRegionStateChangedAt[region] > 0 ? now - gRegionStateChangedAt[region] : ALERT_CLEAR_HOLD_MS;
             color = fixedAlertClearColor(colorForAlertState(gConfig, gAlerts[region], night), night,
                 elapsed, true, assignedIndexForLed(i), logicalCount, 255);
         } else if (recentClear) {
@@ -383,15 +390,27 @@ void ledsHandle() {
     }
     gLastLedFrameAt = now;
 
+    // A completed transition must not appear recent again after millis() wraps.
+    for (auto& changedAt : gRegionStateChangedAt) {
+        if (changedAt && now - changedAt >= ALERT_CLEAR_HOLD_MS) changedAt = 0;
+    }
+
     bool night = isNightMode();
 
     // Soft-start helps avoid current spikes right after boot. The night cap is
     // also applied globally as a last-resort safety net before any frame render.
-    const uint8_t startupBrightness = (now >= LED_SOFTSTART_MS)
+    static bool softStartComplete = false;
+    if (now >= LED_SOFTSTART_MS) softStartComplete = true;
+    const uint8_t startupBrightness = softStartComplete
         ? 255
         : (uint8_t)max(20UL, (now * 255UL) / LED_SOFTSTART_MS);
     strip.setBrightness(night ? min<uint8_t>(startupBrightness, modeBrightnessLimit(true)) : startupBrightness);
 
+    // A closed tab or a lost phone connection may never send /done. Leave the
+    // draft untouched and resume the latest map in this same frame.
+    if (gCalibrationActive && now - gCalibrationLastStepAt >= CALIBRATION_IDLE_MS) {
+        endCalibration();
+    }
     if (gCalibrationActive) {
         renderCalibrationFrame();
         return;
@@ -408,11 +427,21 @@ void ledsHandle() {
     } else {
         gInternetOfflineTracked = false;
     }
-    bool activeAlerts = hasActiveAlerts();
-    bool recentClear = hasRecentClearAnimation(now);
-
-    if (activeAlerts || recentClear) {
-        renderAlertClearState(night);
+    // No live packet or saved snapshot yet: zero-initialized states are not
+    // an all-clear. Setup and calibration have their own indicators.
+    if (!gFetchOk) {
+        strip.clear();
+        ledsShowIfChanged();
+        return;
+    }
+    // Freshness belongs to the map, not the connection: the broker may be
+    // silent, and a live HTTP reserve is valid even while MQTT is offline.
+    if (alertsDataFresh()) {
+        if (hasActiveAlerts() || hasRecentClearAnimation(now)) {
+            renderAlertClearState(night);
+        } else {
+            renderGlobalState(animationForState(MAP_STATE_IDLE), ukraineBlueColor(), ukraineYellowColor());
+        }
         return;
     }
 
@@ -429,18 +458,6 @@ void ledsHandle() {
         return;
     }
 
-    if (strlen(gConfig.mqttHost) && !gMqttConnected && !alertsDataFresh()) {
-        alertsAutonomousHealthTick();
-        // MQTT lost: keep retained autonomous state without pulsing.
-        renderRetainedState(night, true);
-        return;
-    }
-
-    // Avoid short startup blue flash before first real alert payload arrives.
-    if (!gFetchOk) {
-        renderRetainedState(night, false);
-        return;
-    }
-
-    renderGlobalState(animationForState(MAP_STATE_IDLE), ukraineBlueColor(), ukraineYellowColor());
+    alertsAutonomousHealthTick();
+    renderRetainedState(night, true);
 }

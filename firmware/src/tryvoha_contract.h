@@ -54,33 +54,68 @@ inline time_t timestamp(const char *s) {
     return time_t((days + day - 1) * 86400UL + hour * 3600UL + minute * 60UL + second);
 }
 
-inline bool fresh(time_t updated, time_t now) {
-    return updated > 0 && now >= 1700000000 && difftime(now, updated) <= MAX_AGE_SECONDS && difftime(updated, now) <= 30;
+// https://tryvoha.online/api: stale after >90 s without a successful source
+// poll. The legacy payload had only updated_at; keep its 180 s limit.
+constexpr unsigned MAX_SOURCE_AGE_SECONDS = 90;
+inline bool fresh(time_t updated, time_t now, bool sourceTime = false) {
+    const unsigned limit = sourceTime ? MAX_SOURCE_AGE_SECONDS : MAX_AGE_SECONDS;
+    return updated > 0 && now >= 1700000000 && difftime(now, updated) <= limit && difftime(updated, now) <= 30;
+}
+
+inline time_t jsonTimestamp(JsonVariantConst value) {
+    const JsonString text = value.as<JsonString>();
+    // A JSON string can contain an escaped NUL after an otherwise valid stamp.
+    return text && text.size() == strlen(text.c_str()) ? timestamp(text.c_str()) : 0;
 }
 
 // Keep only one alert object in RAM; the complete response can exceed 30 KB.
 // HTTPClient decodes chunk framing before sending bytes to this parser.
 class Parser {
     char envelope[256] = {}, item[1024] = {};
-    size_t envelopeSize = 0, itemSize = 0, bytes = 0;
-    unsigned entries = 0, depth = 0;
+    size_t bytes = 0;
+    uint16_t envelopeSize = 0, itemSize = 0;
+    char lastToken = 0;
+    bool leadingZero = false;
+    uint8_t nulDigitsLeft = 0;
+    // All bounded by the object buffers or the 300-entry limit.
+    uint16_t entries = 0, depth = 0, envelopeFields = 0, itemFields = 0;
     bool quoted = false, escaped = false, inArray = false, sawArray = false;
     bool needItem = false, afterItem = false, closed = false, failed = false;
     uint8_t levels[24] = {}, wholeLevels[24] = {};
 
     static bool space(char c) { return c == ' ' || c == '\r' || c == '\n' || c == '\t'; }
     void track(char c) {
-        if (escaped) { escaped = false; return; }
+        if (quoted && static_cast<unsigned char>(c) < 0x20) failed = true;
+        // Reject \u0000 before ArduinoJson turns a key or slug into a
+        // truncated C string. An escaped backslash does not start a codepoint.
+        if (escaped) {
+            escaped = false;
+            if (c == 'u') nulDigitsLeft = 4;
+            return;
+        }
+        if (nulDigitsLeft) {
+            if (c != '0') nulDigitsLeft = 0;
+            else if (--nulDigitsLeft == 0) failed = true;
+        }
         if (quoted && c == '\\') { escaped = true; return; }
         if (c == '"') quoted = !quoted;
-        if (!quoted) {
+        if (!quoted && !space(c)) {
+            // ArduinoJson also accepts bare keys, single quotes and +0/00.
+            if (c == '\'' || (c == ':' && lastToken != '"') || (lastToken == ':' && c == '+') ||
+                (leadingZero && c >= '0' && c <= '9')) failed = true;
+            leadingZero = (lastToken == ':' || lastToken == '-') && c == '0';
+            lastToken = c;
+            // ArduinoJson merges duplicate keys. Count actual top-level
+            // members before decoding, including escaped spellings.
+            if (depth == 1 && c == ':') ++(inArray ? itemFields : envelopeFields);
             if (c == '{' || c == '[') ++depth;
             if (c == '}' || c == ']') { if (depth) --depth; else failed = true; }
         }
     }
     bool acceptItem() {
         StaticJsonDocument<768> doc;
-        if (deserializeJson(doc, item, itemSize) || !doc.is<JsonObject>()) return false;
+        if (deserializeJson(doc, item, itemSize) ||
+            !doc.is<JsonObject>() || doc.size() != itemFields) return false;
         const char *slug = doc["slug"], *type = doc["type"], *level = doc["level"];
         if (!slug || !*slug || !type || !level || (strcmp(level, "yellow") && strcmp(level, "red"))) return false;
         const char *region = nullptr;
@@ -97,7 +132,7 @@ class Parser {
     }
 public:
     bool write(char c) {
-        if (failed || !c || ++bytes > MAX_BODY) return false;
+        if (failed || !c || ++bytes > MAX_BODY) return failed = true, false;
         if (inArray) {
             if (!itemSize) {
                 if (space(c)) return true;
@@ -116,7 +151,7 @@ public:
                 track(c);
                 if (!depth) {
                     if (!acceptItem()) return failed = true, false;
-                    itemSize = 0; afterItem = true;
+                    itemSize = 0; itemFields = 0; afterItem = true;
                 }
                 return !failed;
             }
@@ -136,14 +171,25 @@ public:
         return !failed;
     }
 
-    bool finish(uint8_t *out, time_t now, time_t &updated) {
+    // Retain sourceTime with updated for later fresh() checks. False marks
+    // the legacy format, where polling freshness cannot be verified.
+    bool finish(uint8_t *out, time_t now, time_t &updated, bool *sourceTime = nullptr) {
         if (failed || !closed || inArray || !sawArray) return false;
         StaticJsonDocument<384> doc;
-        if (deserializeJson(doc, envelope, envelopeSize) || !doc.is<JsonObject>() ||
+        if (deserializeJson(doc, envelope, envelopeSize) ||
+            !doc.is<JsonObject>() || doc.size() != envelopeFields ||
             !doc["alerts"].is<JsonArray>() || !doc["active"].is<unsigned>() ||
             doc["active"].as<unsigned>() != entries) return false;
-        const time_t parsed = timestamp(doc["updated_at"]);
-        if (!fresh(parsed, now)) return false;
+        // Accept legacy responses missing both fields, never a partial pair.
+        const bool hasSource = doc.containsKey("source_updated_at");
+        if (hasSource != doc.containsKey("stale")) return false;
+        if (hasSource && (!doc["stale"].is<bool>() || doc["stale"].as<bool>())) return false;
+        // A quiet map may have an old updated_at. Validate its format and
+        // clock skew, but use the last successful source poll when available.
+        const time_t changed = jsonTimestamp(doc["updated_at"]);
+        if (!changed || difftime(changed, now) > 30) return false;
+        const time_t parsed = hasSource ? jsonTimestamp(doc["source_updated_at"]) : changed;
+        if (!fresh(parsed, now, hasSource)) return false;
         for (unsigned i = 0; i < 24; ++i) { // Crimea is not covered by this API.
             if (levels[i] == 3) out[i] = 3;
             else if (levels[i] == 1) out[i] = (wholeLevels[i] & 1) ? 1 : 4;
@@ -151,6 +197,7 @@ public:
             else out[i] = 0;
         }
         updated = parsed;
+        if (sourceTime) *sourceTime = hasSource;
         return true;
     }
 };

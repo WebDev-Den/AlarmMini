@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <stdlib.h>
 #include "platform_compat.h"
 
 #include "storage.h"
@@ -30,19 +31,46 @@ constexpr size_t UART_READ_BUDGET_PER_TICK = 1024;
 
 struct RxState
 {
-    char line[UART_LINE_MAX + 1];
+    // Short commands and 128-byte HEX chunks (including framing) stay inline.
+    char shortLine[320];
+    char *longLine;
     size_t lineLen;
-    uint32_t lineStartAt;
     uint32_t lastByteAt;
     bool discardingLine;
 
     bool receivingConfig;
-    char payload[UART_PAYLOAD_MAX + 1];
+    char *payload;
     size_t payloadLen;
     uint32_t lastChunkAt;
+
+    char *line() { return longLine ? longLine : shortLine; }
+
+    bool reserveLineByte()
+    {
+        if (longLine || lineLen < sizeof(shortLine) - 1) return true;
+        longLine = static_cast<char *>(malloc(UART_LINE_MAX + 1));
+        if (!longLine) return false;
+        memcpy(longLine, shortLine, lineLen);
+        return true;
+    }
 };
 
 static RxState gState{};
+
+// RX buffers can contain credentials. Don't let the compiler elide the wipe.
+inline void clearRxBytes(volatile char *p, size_t count)
+{
+    while (count--)
+        *p++ = 0;
+}
+
+inline void releaseRxBuffer(char *&buffer, size_t capacity)
+{
+    if (!buffer) return;
+    clearRxBytes(buffer, capacity);
+    free(buffer);
+    buffer = nullptr;
+}
 
 inline int hexNibble(char ch)
 {
@@ -223,9 +251,9 @@ inline void copyBounded(char *dst, size_t size, const char *value)
 
 inline void resetLineBuffer()
 {
+    releaseRxBuffer(gState.longLine, UART_LINE_MAX + 1);
+    clearRxBytes(gState.shortLine, sizeof(gState.shortLine));
     gState.lineLen = 0;
-    gState.line[0] = '\0';
-    gState.lineStartAt = 0;
     gState.discardingLine = false;
 }
 
@@ -233,13 +261,13 @@ inline void resetSession()
 {
     gState.receivingConfig = false;
     gState.payloadLen = 0;
-    gState.payload[0] = '\0';
+    releaseRxBuffer(gState.payload, UART_PAYLOAD_MAX + 1);
     gState.lastChunkAt = 0;
 }
 
 inline bool decodeHexAppend(const char *hex, size_t hexLen)
 {
-    if ((hexLen & 1U) != 0)
+    if (!gState.payload || (hexLen & 1U) != 0)
         return false;
 
     const size_t bytesToAdd = hexLen / 2U;
@@ -534,6 +562,7 @@ inline void handleSimpleProtocol(const char *line)
         return;
     }
 
+    resetSession();
     sendNack("line", "unsupported_format");
 }
 
@@ -546,6 +575,11 @@ inline void applyIncomingConfig()
     }
 
     DynamicJsonDocument doc(CONFIG_JSON_CAPACITY);
+    if (doc.capacity() == 0)
+    {
+        sendNack("set_end", "cfg_alloc_failed");
+        return;
+    }
     const auto err = deserializeJson(doc, gState.payload, gState.payloadLen);
     if (err)
     {
@@ -845,6 +879,13 @@ inline void handleCommand(const char *cmd, const char *data, JsonVariantConst ro
     if (strcmp(cmd, "set_begin") == 0)
     {
         resetSession();
+        gState.payload = static_cast<char *>(malloc(UART_PAYLOAD_MAX + 1));
+        if (!gState.payload)
+        {
+            sendNack(cmd, "cfg_alloc_failed");
+            return;
+        }
+        gState.payload[0] = '\0';
         gState.receivingConfig = true;
         gState.lastChunkAt = millis();
         sendAck(cmd);
@@ -860,6 +901,7 @@ inline void handleCommand(const char *cmd, const char *data, JsonVariantConst ro
         }
         if (!data || !data[0])
         {
+            resetSession();
             sendNack(cmd, "missing_data");
             return;
         }
@@ -884,6 +926,7 @@ inline void handleCommand(const char *cmd, const char *data, JsonVariantConst ro
         }
 
         gState.receivingConfig = false;
+        // ArduinoJson borrows strings from the mutable payload through the save.
         applyIncomingConfig();
         resetSession();
         return;
@@ -896,6 +939,7 @@ inline void handleCommand(const char *cmd, const char *data, JsonVariantConst ro
         return;
     }
 
+    resetSession();
     sendNack(cmd, "unknown_cmd");
 }
 
@@ -922,30 +966,37 @@ inline void processLine(const char *line)
             return handleCommand("set_end", nullptr);
         if (strncmp(line, "AMCFG SET DATA ", 15) == 0)
             return handleCommand("set_data", line + 15);
+        resetSession();
         sendNack("AMCFG", "unknown_legacy_cmd");
         return;
     }
 
     if (line[0] == '{')
     {
-        DynamicJsonDocument cmdDoc(CONFIG_JSON_CAPACITY + 512);
-        const auto err = deserializeJson(cmdDoc, line);
-        if (err)
+        // Drop the command document before allocating the RX payload or
+        // parsing the full configuration. Only literals escape this scope.
+        const char *deferred = nullptr;
         {
-            sendNack("json", "parse_error");
-            return;
-        }
+            DynamicJsonDocument cmdDoc(CONFIG_JSON_CAPACITY + 512);
+            if (!cmdDoc.capacity() || deserializeJson(cmdDoc, line))
+            {
+                resetSession();
+                sendNack("json", cmdDoc.capacity() ? "parse_error" : "cfg_alloc_failed");
+                return;
+            }
 
-        const char *cmd = cmdDoc["cmd"] | "";
-        const char *data = cmdDoc["data"] | nullptr;
-        if (!cmd[0])
-        {
-            sendNack("json", "missing_cmd");
-            return;
+            const char *cmd = cmdDoc["cmd"] | "";
+            if (!cmd[0])
+            {
+                resetSession();
+                sendNack("json", "missing_cmd");
+                return;
+            }
+            if (strcmp(cmd, "set_begin") == 0) deferred = "set_begin";
+            else if (strcmp(cmd, "set_end") == 0) deferred = "set_end";
+            else return handleCommand(cmd, cmdDoc["data"].as<const char *>(), cmdDoc.as<JsonVariantConst>());
         }
-
-        handleCommand(cmd, data, cmdDoc.as<JsonVariantConst>());
-        return;
+        return handleCommand(deferred, nullptr);
     }
 
     char cmd[24];
@@ -956,12 +1007,15 @@ inline void processLine(const char *line)
         return;
     }
 
+    resetSession();
     sendNack("line", "unsupported_format");
 }
 
 inline void init()
 {
-    memset(&gState, 0, sizeof(gState));
+    resetLineBuffer();
+    resetSession();
+    gState.lastByteAt = 0;
 }
 
 inline void handle()
@@ -971,12 +1025,17 @@ inline void handle()
     if ((gState.lineLen > 0 || gState.discardingLine) && now - gState.lastByteAt > UART_LINE_TIMEOUT_MS)
     {
         resetLineBuffer();
+        resetSession();
         sendNack("line", "line_timeout");
     }
 
     if (gState.receivingConfig && now - gState.lastChunkAt > UART_SESSION_TIMEOUT_MS)
     {
         resetSession();
+        if (gState.lineLen) {
+            resetLineBuffer();
+            gState.discardingLine = true;
+        }
         sendNack("set", "session_timeout");
     }
 
@@ -985,10 +1044,7 @@ inline void handle()
     {
         const char ch = (char)CONSOLE_PORT.read();
         consumedBytes++;
-        const uint32_t ts = millis();
-        if (gState.lineLen == 0)
-            gState.lineStartAt = ts;
-        gState.lastByteAt = ts;
+        gState.lastByteAt = millis();
 
         if (ch == '\r')
             continue;
@@ -996,8 +1052,8 @@ inline void handle()
         if (ch == '\n')
         {
             if (!gState.discardingLine) {
-                gState.line[gState.lineLen] = '\0';
-                processLine(gState.line);
+                gState.line()[gState.lineLen] = '\0';
+                processLine(gState.line());
             }
             resetLineBuffer();
             break; // At most one potentially expensive command per loop tick.
@@ -1005,15 +1061,17 @@ inline void handle()
 
         if (gState.discardingLine) continue;
 
-        if (gState.lineLen >= UART_LINE_MAX || ch == '\0')
+        const bool overflow = gState.lineLen >= UART_LINE_MAX || ch == '\0';
+        if (overflow || !gState.reserveLineByte())
         {
             resetLineBuffer();
+            resetSession();
             gState.discardingLine = true;
-            sendNack("line", "line_overflow");
+            sendNack("line", overflow ? "line_overflow" : "line_alloc_failed");
             continue;
         }
 
-        gState.line[gState.lineLen++] = ch;
+        gState.line()[gState.lineLen++] = ch;
 
     }
 }

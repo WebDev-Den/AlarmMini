@@ -56,6 +56,13 @@ const char *loggerCategoryKey(uint16_t category);
 const char *loggerCategoryLabel(uint16_t category);
 const char *loggerLevelKey(uint8_t level);
 
-#define LOG_INFO(cat, fmt, ...) loggerWritef(LOG_LEVEL_INFO, cat, fmt, ##__VA_ARGS__)
-#define LOG_WARN(cat, fmt, ...) loggerWritef(LOG_LEVEL_WARN, cat, fmt, ##__VA_ARGS__)
-#define LOG_ERROR(cat, fmt, ...) loggerWritef(LOG_LEVEL_ERROR, cat, fmt, ##__VA_ARGS__)
+// LOG_* takes a literal format. On ESP8266, keep those strings out of the
+// DRAM needed by BearSSL. Runtime messages still go through loggerWrite().
+#if defined(ARDUINO_ARCH_ESP8266)
+#define ALARMMINI_LOG_FMT(fmt) PSTR(fmt)
+#else
+#define ALARMMINI_LOG_FMT(fmt) fmt
+#endif
+#define LOG_INFO(cat, fmt, ...) loggerWritef(LOG_LEVEL_INFO, cat, ALARMMINI_LOG_FMT(fmt), ##__VA_ARGS__)
+#define LOG_WARN(cat, fmt, ...) loggerWritef(LOG_LEVEL_WARN, cat, ALARMMINI_LOG_FMT(fmt), ##__VA_ARGS__)
+#define LOG_ERROR(cat, fmt, ...) loggerWritef(LOG_LEVEL_ERROR, cat, ALARMMINI_LOG_FMT(fmt), ##__VA_ARGS__)

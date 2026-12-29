@@ -23,18 +23,61 @@ struct Pixels {
 } strip;
 void ledsShowIfChanged() {}
 
-class WiFiClient {
-public:
-    bool stopped = false;
-    virtual int available() { return stopped ? 0 : 1; }
-    void stop() { stopped = true; }
-};
-
 struct IPAddress {
     uint32_t value = 0;
     IPAddress() = default;
     explicit IPAddress(uint32_t raw) : value(raw) {}
+    IPAddress(byte a, byte b, byte c, byte d) : value(a | (b << 8) | (c << 16) | (uint32_t(d) << 24)) {}
+    byte operator[](int i) const { return byte(value >> (8 * i)); }
+    bool fromString(const char*) { return false; } // Exercise cached DNS.
 };
+using wl_status_t = int;
+struct RuntimeWiFi : FakeWiFi {
+    IPAddress localIP() { return IPAddress(192, 0, 2, 1); }
+} runtimeWiFi;
+#define WiFi runtimeWiFi
+struct { uint32_t getFreeHeap() { return 32000; } } ESP;
+void platformUniqueSuffix(char *out, size_t size) { snprintf(out, size, "abcdef"); }
+
+// Only the socket is simulated: the pinned PubSubClient decodes the wire
+// header, calls the real firmware callback and emits the QoS 1 ACK.
+class WiFiClient {
+public:
+    bool stopped = false;
+    std::string input;
+    unsigned delayMs = 0, subscriptions = 0, acks = 0;
+    int connect(IPAddress, uint16_t) { stopped = false; return 1; }
+    int connect(const char*, uint16_t) { return 0; }
+    bool connected() { return !stopped; }
+    void setTimeout(unsigned) {}
+    void flush() {}
+    void stop() { stopped = true; input.clear(); }
+    virtual int available() { return int(input.size()); }
+    virtual int read() {
+        assert(!input.empty());
+        clockMs += delayMs;
+        delayMs = 0;
+        const byte b = input.front();
+        input.erase(0, 1);
+        return b;
+    }
+    size_t write(byte) { return 1; }
+    size_t write(const byte *data, size_t size) {
+        if (data[0] == 0x10) input.append("\x20\x02\0\0", 4); // CONNACK
+        if (data[0] == 0x82) {
+            ++subscriptions;
+            input.append("\x90\x03", 2).append((const char*)data + 2, 2).push_back(1);
+        }
+        if (data[0] == 0x40) ++acks;
+        if (data[0] == 0xc0) input.append("\xd0\0", 2); // PINGRESP
+        return size;
+    }
+};
+using Client = WiFiClient;
+using Stream = Print;
+using boolean = bool;
+inline byte pgm_read_byte_near(const byte *p) { return *p; }
+#include <PubSubClient.cpp>
 struct ip_addr_t { uint32_t value; };
 #define IP_IS_V4(value) true
 #define ip_2_ip4(value) value
@@ -94,7 +137,147 @@ static std::string allStates(const char *value) {
     return result + ']';
 }
 
+static void publish(const std::string &payload, byte flags = 0, unsigned delayMs = 0) {
+    const std::string topic = DEFAULT_MQTT_TOPIC;
+    std::string body{0, char(topic.size())};
+    body += topic;
+    if (flags & 2) body.append("\0\x01", 2);
+    body += payload;
+    assert(body.size() < 128 && _mqttWifi.input.empty());
+    _mqttWifi.input = std::string{char(0x30 | flags), char(body.size())} + body;
+    _mqttWifi.delayMs = delayMs;
+    alertsHandle();
+    alertsFallbackTick();
+}
+
+static void testMqttLoop() {
+    strcpy(gConfig.mqttHost, "broker.test");
+    strcpy(gConfig.fallbackUrl, "https://reserve.test/map");
+    _mqttHasResolvedIp = true;
+    _mqttResolvedIp = IPAddress(192, 0, 2, 2);
+    clockMs = 700000;
+    assert(_mqttConnect());
+    alertsHandle(); // SUBACK
+    publish(allStates("0"), 1); // No saved map on cold boot.
+    assert(!gFetchOk && !alertsDataFresh() && !_mqttSnapshotDirty);
+    assert(reserveBusy && std::string(reserveResponse.url) == tryvoha::URL);
+    reserveResponse.status = 503;
+    reserveReady = true;
+    alertsFallbackTick();
+    assert(reserveBusy && std::string(reserveResponse.url) == gConfig.fallbackUrl);
+    reserveResponse.status = 200;
+    strcpy(reserveResponse.body, allStates("3").c_str());
+    reserveReady = true;
+    alertsFallbackTick();
+    assert(gUsingHttpFallback && !gUsingTryvohaFallback && gAlerts[0] == 3);
+    for (unsigned delay : {0U, 1U, 7U}) {
+        const auto before = clockMs;
+        publish(allStates("1"), 0, delay);
+        assert(gLastMqttMessageAt == before + delay);
+        assert(gMqttConnected && !gMqttDataStale && gMqttStaleReconnects == 0);
+        assert(alertsMqttFresh(clockMs) && !reserveBusy && gAlerts[0] == 1);
+    }
+    std::puts("PASS MQTT callback +0/+1/+7 ms: no spurious reconnect or fallback");
+
+    // A healthy but quiet socket must not solicit retained replays every minute.
+    const auto lastLive = gLastMqttMessageAt;
+    clockMs = lastLive + 60000;
+    alertsHandle();
+    assert(_mqttWifi.subscriptions == 1);
+    clockMs = lastLive + fallbackContract::FRESH_MS - 1;
+    alertsHandle();
+    alertsFallbackTick();
+    assert(!reserveBusy && alertsDataFresh());
+    ++clockMs;
+    alertsHandle();
+    alertsFallbackTick();
+    assert(gMqttConnected && !alertsMqttFresh(clockMs) && gMqttDataStale);
+    assert(reserveBusy && std::string(reserveResponse.url) == tryvoha::URL);
+    assert(gAlerts[0] == 1 && gLastMqttMessageAt == lastLive);
+
+    reserveResponse.status = 200;
+    reserveResponse.updatedAt = time(nullptr);
+    memset(reserveResponse.tryvohaStates, 3, sizeof(reserveResponse.tryvohaStates));
+    reserveReady = true;
+    alertsFallbackTick();
+    assert(gUsingTryvohaFallback && gAlerts[0] == 3 && gAlerts[24] == 1);
+
+    // A retained clear at reconnect must not displace a working reserve.
+    _mqttWifi.stop();
+    ++clockMs;
+    alertsHandle();
+    assert(gMqttConnected && _mqttWifi.subscriptions == 2);
+    alertsHandle(); // SUBACK
+    const auto accepted = gMqttMessagesReceived;
+    publish(allStates("0"), 3); // RETAIN, QoS 1
+    assert(_mqttWifi.acks == 1);
+    assert(gMqttMessagesReceived == accepted && !alertsMqttFresh(clockMs));
+    assert(gUsingTryvohaFallback && alertsDataFresh() && gAlerts[0] == 3);
+    publish(allStates("1"), 1); // RETAIN, QoS 0
+    assert(gMqttMessagesReceived == accepted && gAlerts[0] == 3);
+    publish(allStates("1"), 2); // Identical live QoS 1 delivery wins immediately.
+    assert(_mqttWifi.acks == 2 && gMqttMessagesReceived == accepted + 1);
+    assert(alertsMqttFresh(clockMs) && !gUsingHttpFallback && gAlerts[0] == 1);
+    const auto transition = gRegionStateChangedAt[0];
+    for (int i = 0; i < 3; ++i) {
+        clockMs += 60000;
+        publish(allStates("1"));
+        assert(gLastMqttMessageAt == clockMs && !reserveBusy && alertsMqttFresh(clockMs));
+        assert(!gAlertsChanged && gRegionStateChangedAt[0] == transition);
+        alertsHandle(); // Consume any PINGRESP queued behind PUBLISH.
+    }
+    std::puts("PASS MQTT silence at 90 s, reconnect, retained QoS 0/1 vs identical live heartbeats");
+
+    // The callback timestamp itself can wrap to zero. Separate a missing
+    // first message from that valid timestamp and test both timeouts.
+    clockMs = 0xffffffffUL;
+    publish(allStates("1"), 0, 1);
+    assert(clockMs == 0 && gLastMqttMessageAt == 0 && alertsMqttFresh(clockMs));
+    assert(std::string(alertsDataSource()) == "mqtt" && !reserveBusy);
+    alertsHandle(); // PINGRESP
+    clockMs = MQTT_STALE_RECONNECT_MS;
+    alertsHandle();
+    assert(gMqttConnected && gMqttDataStale && !alertsMqttFresh(clockMs));
+    ++clockMs;
+    alertsHandle();
+    assert(!gMqttConnected && gMqttStaleReconnects == 1);
+    alertsHandle();
+    assert(gMqttConnected && _mqttWifi.subscriptions == 3);
+    alertsHandle(); // SUBACK
+    publish(allStates("0"), 1);
+    assert(!alertsMqttFresh(clockMs) && gMqttDataStale && gAlerts[0] == 1);
+    assert(reserveBusy && std::string(reserveResponse.url) == tryvoha::URL);
+    // No live data since subscribing: retry only after another full timeout.
+    clockMs += MQTT_STALE_RECONNECT_MS;
+    alertsHandle();
+    assert(gMqttConnected && gMqttStaleReconnects == 1);
+    ++clockMs;
+    alertsHandle();
+    assert(!gMqttConnected && gMqttStaleReconnects == 2);
+    alertsHandle();
+    alertsHandle();
+    assert(gMqttConnected && _mqttWifi.subscriptions == 4);
+    reserveReady = true; // A late Tryvoha reply cannot replace the first live publication.
+    publish(allStates("4"));
+    assert(alertsMqttFresh(clockMs) && !reserveBusy && gAlerts[0] == 4);
+    std::puts("PASS MQTT rollover to zero, 10-minute recovery with/without first live PUBLISH");
+
+    // A socket can be lost during loop() rather than before alertsHandle().
+    // Drop the keepalive response while continuing to receive valid states.
+    clockMs += 60001;
+    publish(allStates("4"));
+    assert(_mqttWifi.input == std::string("\xd0\0", 2));
+    _mqttWifi.input.clear();
+    clockMs += 60001;
+    alertsHandle();
+    alertsFallbackTick();
+    assert(!gMqttConnected && !alertsMqttFresh(clockMs) && gMqttDataStale);
+    assert(reserveBusy && std::string(reserveResponse.url) == tryvoha::URL && gAlerts[0] == 4);
+    std::puts("PASS MQTT keepalive loss during loop immediately selects Tryvoha");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--mqtt")) { testMqttLoop(); return 0; }
     static_assert(sizeof(void*) == 4, "Run in 32-bit mode to match MCU JSON capacities");
     testTryvohaParser();
     if (argc > 1) {
@@ -109,6 +292,7 @@ int main(int argc, char **argv) {
     // Whole-packet time budget remains bounded even when the broker keeps
     // supplying bytes. Check the deadline across 32-bit millis rollover too.
     MqttWiFiClient client;
+    client.input = "x";
     clockMs = 0xFFFFFF00UL;
     client.beginOperation();
     clockMs += 1499;
@@ -272,8 +456,7 @@ int main(int argc, char **argv) {
     clockMs = 100000;
     WiFi.state = WL_CONNECTED;
     gMqttConnected = true;
-    gLastMqttMessageAt = clockMs;
-    gUsingFallbackSnapshot = false;
+    deliver(allStates("1"));
     strcpy(gConfig.fallbackUrl, "https://reserve.test/alerts?token=query-only");
     strcpy(gConfig.fallbackToken, "private-test-token");
     alertsFallbackTick();
@@ -283,11 +466,16 @@ int main(int argc, char **argv) {
     assert(reserveStarted == 1 && reserveBusy && std::string(reserveResponse.url) == tryvoha::URL);
     assert(reserveToken.empty()); // Custom credentials never reach Tryvoha.
     reserveResponse.status = 200;
+    reserveResponse.sourceTime = true;
     reserveResponse.updatedAt = time(nullptr);
     memset(reserveResponse.tryvohaStates, 1, sizeof(reserveResponse.tryvohaStates));
     reserveReady = true;
     alertsFallbackTick();
     assert(gUsingTryvohaFallback && alertsDataFresh());
+    gTryvohaUpdatedAt -= 91;
+    assert(!alertsDataFresh()); // Last poll can expire before the local 90 s lease.
+    gTryvohaUpdatedAt += 91;
+    reserveResponse.sourceTime = false;
     gMqttConnected = true;
     assert(!alertsMqttFresh(clockMs)); // Reconnection alone is not a new payload.
     gMqttConnected = false;
@@ -333,16 +521,22 @@ int main(int argc, char **argv) {
     alertsFallbackTick();
     assert(std::string(reserveResponse.url) == tryvoha::URL); // Probe higher priority first.
     reserveResponse.status = 200;
-    reserveResponse.updatedAt = time(nullptr) - 181;
+    reserveResponse.sourceTime = true;
+    reserveResponse.updatedAt = time(nullptr) - 91; // Expired between parse and delivery.
+    memset(reserveResponse.tryvohaStates, 0, sizeof(reserveResponse.tryvohaStates));
     reserveReady = true;
     alertsFallbackTick();
     assert(gFallbackErrors == 2 && gUsingTryvohaFallback);
+    assert(gTryvohaHttpStatus == -1007);
+    reserveResponse.sourceTime = false;
     assert(std::string(reserveResponse.url) == gConfig.fallbackUrl && reserveBusy);
     strcpy(reserveResponse.body, "[0,1]");
     reserveReady = true;
     alertsFallbackTick();
     assert(gFallbackErrors == 3 && gAlerts[8] == 3 && gAlerts[4] == 2); // Stale provider cannot clear.
-    gTryvohaUpdatedAt -= 181;
+    gTryvohaUpdatedAt -= 100;
+    assert(alertsDataFresh()); // Legacy response keeps its own age limit after a rejected modern one.
+    gTryvohaUpdatedAt -= 81;
     assert(!alertsDataFresh());
     clockMs += 30000;
     alertsFallbackTick();
@@ -559,5 +753,27 @@ int main(int argc, char **argv) {
     gConfig.stateColors[1].night.a = 0;
     renderAlertClearState(true); assert(strip.colors[0] == 0);
     std::puts("PASS multistate transitions: MQTT/HTTP, repeated packets, day/night pulses, 30s settle, retained caps, dark colors");
+    // A response can land at the exact wrap tick. Expiry must latch even
+    // for a custom source with no wall-clock timestamp.
+    gMqttConnected = false;
+    strcpy(gConfig.fallbackUrl, "https://other.test/wrap");
+    clockMs = 0xFFFFFF00UL;
+    alertsFallbackTick();
+    assert(reserveBusy && std::string(reserveResponse.url) == tryvoha::URL);
+    reserveResponse.status = 503; reserveReady = true;
+    alertsFallbackTick();
+    assert(reserveBusy && std::string(reserveResponse.url) == gConfig.fallbackUrl);
+    clockMs = 0;
+    strcpy(reserveResponse.body, allStates("1").c_str());
+    reserveResponse.status = 200; reserveReady = true;
+    alertsFallbackTick();
+    assert(alertsDataFresh() && gAlerts[0] == 1);
+    assert(gRegionStateChangedAt[0] && clockMs - gRegionStateChangedAt[0] < ALERT_CLEAR_HOLD_MS);
+    WiFi.state = 0;
+    clockMs = fallbackContract::FRESH_MS;
+    alertsFallbackTick(); assert(!alertsDataFresh());
+    clockMs = 100; // another full cycle, still no network
+    alertsFallbackTick(); assert(!alertsDataFresh() && gAlerts[0] == 1);
+    std::puts("PASS HTTP at millis zero, no old custom map revived after a full cycle");
     std::printf("PASS runtime regressions: MQTT/DNS/snapshot (%d power cuts), UART, multistate MQTT/HTTP/rendering/legacy snapshot\n", snapshotOperations);
 }

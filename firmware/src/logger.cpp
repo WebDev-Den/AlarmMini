@@ -173,7 +173,11 @@ void loggerWritef(uint8_t level, uint16_t category, const char *fmt, ...)
     char buffer[LOG_MESSAGE_LEN];
     va_list args;
     va_start(args, fmt);
+#if defined(ARDUINO_ARCH_ESP8266)
+    vsnprintf_P(buffer, sizeof(buffer), fmt, args);
+#else
     vsnprintf(buffer, sizeof(buffer), fmt, args);
+#endif
     va_end(args);
     loggerWrite(level, category, buffer);
 }

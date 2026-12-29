@@ -575,6 +575,7 @@ void handleCalibrateLed()
     }
     gCalibrationActive = true;
     gCalibrationIndex = idx;
+    gCalibrationLastStepAt = millis();
     LOG_INFO(LOG_CAT_CALIBRATION, "Calibration LED index=%d", idx);
     addCors();
     gServer.send(200, "text/plain", "OK");
@@ -585,8 +586,7 @@ void handleCalibrateDone()
     if (!ensureAuthorized())
         return;
 
-    gCalibrationActive = false;
-    gCalibrationIndex = -1;
+    endCalibration();
     strip.clear();
     ledsShowIfChanged();
     LOG_INFO(LOG_CAT_CALIBRATION, "Calibration mode finished");

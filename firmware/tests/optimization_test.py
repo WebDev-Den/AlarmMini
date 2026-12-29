@@ -27,6 +27,10 @@ def main():
         body += '}\n' + definition(web, 'sendJson') + '\n'
         body += definition(leds, 'ledsShowIfChanged') + '\n'
         (build / 'optimization_under_test.h').write_text(body, encoding='utf-8')
+        led_runtime = leds[leds.index('static constexpr unsigned long LED_FRAME_INTERVAL_MS'):]
+        for name in ['handleCalibrateLed', 'handleCalibrateDone']:
+            led_runtime += '\n' + definition(web, name) + '\n'
+        (build / 'led_under_test.h').write_text(led_runtime, encoding='utf-8')
         includes = [build, tests, firmware / 'src', json_header.parent]
         for target in ['ESP8266', 'ESP32']:
             executable = build / (target + '.exe')

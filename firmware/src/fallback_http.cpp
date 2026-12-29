@@ -120,7 +120,8 @@ template<class ClientType> void request(ClientType &client) {
             else {
                 const int count = http.writeToStream(sink);
                 if (count <= 0 || (http.getSize() >= 0 && count != http.getSize()) ||
-                    !sink->parser.finish(result.tryvohaStates, time(nullptr), result.updatedAt)) result.status = -1007;
+                    !sink->parser.finish(result.tryvohaStates, time(nullptr), result.updatedAt,
+                                         &result.sourceTime)) result.status = -1007;
                 delete sink;
             }
         }
@@ -137,6 +138,7 @@ template<class ClientType> void request(ClientType &client) {
 void fetch() {
     result.body[0] = 0;
     result.updatedAt = 0;
+    result.sourceTime = false;
     result.status = -1000;
     if (WiFi.status() != WL_CONNECTED || !fallbackContract::validUrl(result.url)) return;
     const bool secure = strncmp(result.url, "https://", 8) == 0;
