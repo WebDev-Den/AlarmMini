@@ -1,5 +1,19 @@
 [
   {
+    "version": "2.1.9",
+    "date": "2026-12-29",
+    "ua": [
+      "Панель мапи адаптовано для телефона. На головному екрані можна вибрати регіон, переглянути його стан і перевірити, чи актуальні дані.",
+      "Якщо Wi-Fi зникне під час першого налаштування, форма вибору мережі знову відкриється.",
+      "Для нової панелі оновіть і прошивку, і LittleFS через USB. В інсталяторі виберіть оновлення зі збереженням налаштувань."
+    ],
+    "en": [
+      "The device dashboard now fits phone screens. Select a region to see its status and check whether the data is current.",
+      "If Wi-Fi drops during initial setup, the network form reopens so you can reconnect.",
+      "The new dashboard needs both firmware and LittleFS. Use the USB installer’s update option to keep your settings."
+    ]
+  },
+  {
     "version": "2.1.8",
     "date": "2026-12-29",
     "ua": [

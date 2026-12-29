@@ -47,7 +47,7 @@ COPY = {
         'note': '<b>Втрата даних не означає відбою.</b> Мапа лише доповнює офіційні сповіщення. Керуйтеся ними, навіть якщо світлодіоди не світяться.',
         'qr': 'Сайт, демо й оновлення', 'support': 'Підтримка в Telegram',
         'demo': 'Онлайн-демо на сайті не показує стан вашого пристрою.',
-        'footer': 'Прошивка v2.1.8  •  Особисте використання дозволено. Комерційне — за попередньою письмовою згодою автора.',
+        'footer': 'Прошивка v2.1.9  •  Особисте використання дозволено. Комерційне — за попередньою письмовою згодою автора.',
         'quick': [
             ('Увімкніть мапу', 'На телефоні виберіть <b>AlarmMap-Setup-XXXXXX</b> своєї мапи. Пароль не потрібен. Залишайтеся в мережі без інтернету.'),
             ('Додайте домашній Wi-Fi', 'Відкрийте <b>http://192.168.4.1</b> у браузері. Виберіть домашню мережу <b>2,4 ГГц</b> і збережіть її пароль.'),
@@ -73,7 +73,7 @@ COPY = {
         'note': '<b>Missing data is not an all-clear.</b> This map is a supplementary display. Follow official emergency notifications even if the LEDs are off.',
         'qr': 'Website, demo and updates', 'support': 'Telegram support',
         'demo': 'The live demo on the website does not show your device’s status.',
-        'footer': 'Firmware v2.1.8  •  Personal use permitted. Commercial use requires prior written permission from the author.',
+        'footer': 'Firmware v2.1.9  •  Personal use permitted. Commercial use requires prior written permission from the author.',
         'quick': [
             ('Power on the map', 'On your phone, join your map’s network, <b>AlarmMap-Setup-XXXXXX</b>. No password is needed. Stay connected even without internet.'),
             ('Add your home Wi-Fi', 'Open <b>http://192.168.4.1</b> in your browser. Select your home <b>2.4 GHz</b> network and save its password.'),
@@ -252,7 +252,7 @@ def protocol(output):
         masthead(c, x, height-24, w, title, 'UA')
         label(c, 'Код виробу ____________________', x+193, height-44, 10, GRAY)
         rule(c, x, 38, w)
-        label(c, 'AlarmMini   /   Внутрішній бланк   /   Прошивка v2.1.8   /   Не є сертифікатом безпеки', x, 24, 8.5, GRAY)
+        label(c, 'AlarmMini   /   Внутрішній бланк   /   Прошивка v2.1.9   /   Не є сертифікатом безпеки', x, 24, 8.5, GRAY)
         label(c, f'{page} / 2', x+w-21, 24, 9, BLUE)
         return height-91
 
