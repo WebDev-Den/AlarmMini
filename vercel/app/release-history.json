@@ -1,5 +1,21 @@
 [
   {
+    "version": "2.1.8",
+    "date": "2026-12-29",
+    "ua": [
+      "Після перепідключення мапа чекає нової публікації MQTT. Збережене брокером повідомлення більше не затримує перехід на резерв.",
+      "Мапа відхиляє застарілі або пошкоджені відповіді Tryvoha. Втрата актуальних даних не означає відбій.",
+      "Калібрування завершується після двох хвилин бездіяльності. Передавання налаштувань через USB потребує менше постійно зарезервованої пам’яті.",
+      "Перемикання MQTT → Tryvoha → MQTT перевірено на ESP32-C3. Для ESP8266 виконано збірку й програмні тести без фізичної плати."
+    ],
+    "en": [
+      "After reconnecting, the map waits for a new MQTT publication. A retained message no longer delays failover.",
+      "The map rejects stale or malformed Tryvoha responses. Missing fresh data does not mean an all-clear.",
+      "Calibration ends after two minutes of inactivity. USB settings transfers reserve less memory when idle.",
+      "MQTT → Tryvoha → MQTT was tested on an ESP32-C3. ESP8266 coverage was limited to builds and software tests."
+    ]
+  },
+  {
     "version": "2.1.7",
     "date": "2026-10-16",
     "ua": [

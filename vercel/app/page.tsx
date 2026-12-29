@@ -7,7 +7,7 @@ import type { Manifest } from "esp-web-tools/dist/const";
 import { writeFirmware } from "./installer";
 import { BoardIllustration } from "./board-illustration";
 import { ReleaseHistory } from "./release-history";
-import { version as SITE_VERSION } from "../package.json";
+import installerPackage from "../package.json";
 import airPreset from "../public/profiles/ukrainealarm-air-6-states.json";
 import { TimeZoneField } from "./time-zone-field";
 import { defaultZone, isValid as isTimeZone, supportsTimeZone } from "../../firmware/work_data/timezone-utils";
@@ -1580,7 +1580,7 @@ export default function Page() {
       <header className="topbar">
         <div className="brand">
           <img src="/icon.svg" alt="" width={48} height={48} className="brand-logo" />
-          <div><div className="title-row"><span className="brand-name">AlarmMini</span><span className="version-badge">{t("Інсталятор") + " "}{SITE_VERSION}</span></div><p>{t("Карта повітряних тривог")}</p></div>
+          <div><div className="title-row"><span className="brand-name">AlarmMini</span><span className="version-badge">{t("Інсталятор") + " "}{installerPackage.version}</span></div><p>{t("Карта повітряних тривог")}</p></div>
         </div>
         <div className="topbar-actions"><LanguageSwitcher /><a className="help-link" href={TELEGRAM_GROUP_URL} target="_blank" rel="noreferrer">{t("Допомога у Telegram ↗")}</a></div>
       </header>
