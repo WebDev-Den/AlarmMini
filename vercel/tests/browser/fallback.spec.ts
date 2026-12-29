@@ -73,7 +73,9 @@ test('failed preflight blocks firmware downloads and all device writes', async (
   await page.route('**/api/release-asset?**',route=>{downloads++;return route.abort();});
   await page.goto('/'); await page.locator('.reserve-settings summary').click();
   await page.locator('#install-fallback-url').fill('https://offline.test/alerts');
+  await page.locator('.next').click();
   await page.getByRole('button',{name:'Підключити через USB'}).click();
+  await page.getByRole('radio',{name:/ESP32-C3/}).check();
   await page.getByRole('button',{name:'Оновити й зберегти налаштування'}).click();
   await expect(page.locator('.flash-card [role=alert]')).toContainText('HTTP 503');
   expect(downloads).toBe(0);
@@ -87,7 +89,8 @@ test('saving rechecks a previously valid URL, writes only after success and perm
     checks++;const {url}=route.request().postDataJSON();
     return route.fulfill({status:available?200:422,json:available?{ok:true,url,count:25}:{ok:false,error:'Сервер повернув HTTP 503.'}});
   });
-  await page.goto('/'); await page.getByRole('button',{name:'Підключити через USB'}).click();
+  await page.goto('/'); await page.locator('.next').click();
+  await page.getByRole('button',{name:'Підключити через USB'}).click();
   await page.locator('.advanced-settings > summary').click();
   await page.getByRole('tab',{name:'MQTT',exact:true}).click();
   const input=page.locator('#fallback-url'); const field=page.locator('.fallback-field').filter({has:input});
@@ -121,6 +124,7 @@ test('query tokens work with older firmware without a Bearer token field', async
     return route.fulfill({json:{ok:true,url,count:25}});
   });
   await page.goto('/');await page.evaluate(()=>{(window as any).fakeFirmware='2.0.8';});
+  await page.locator('.next').click();
   await page.getByRole('button',{name:'Підключити через USB'}).click();
   await page.locator('.advanced-settings > summary').click();await page.getByRole('tab',{name:'MQTT',exact:true}).click();
   await page.locator('#fallback-url').fill('https://reserve.test/alerts?token=query-only');

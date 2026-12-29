@@ -7,21 +7,22 @@ const release = { id: 1, name: 'v2.1.3', tag_name: 'v2.1.3', published_at: '2026
 const webRoot = path.resolve('../firmware/work_data');
 const config = JSON.parse(readFileSync(path.join(webRoot, 'config.example.json'), 'utf8'));
 
-test('language changes preserve form data and consent, translate errors, and persist after reload', async ({ page }) => {
+test('language changes preserve form data and preset choice, translate errors, and persist after reload', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/api/releases', route => route.fulfill({ json: [release] }));
   await page.route('**/api/fallback-validation', route => route.fulfill({ status: 400, json: { error: 'Сервер повернув HTTP 503. Потрібна відповідь HTTP 200.' } }));
   await page.goto('/');
   await page.getByRole('radio', { name: /Перше встановлення/ }).check();
-  await page.getByRole('checkbox', { name: /Розумію/ }).check();
+  await page.locator('.setup-options summary').click();
+  await page.locator('.preset-toggle input').uncheck();
   await page.locator('.reserve-settings > summary').click();
   await page.locator('#install-fallback-url').fill('https://example.com/alerts.json?token=keep-this-token');
   await expect(page.locator('#install-fallback-url-token')).toHaveCount(0);
   await page.getByRole('button', { name: 'English', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(page.getByRole('radio', { name: /First installation/ })).toBeChecked();
-  await expect(page.getByRole('checkbox', { name: /I understand/ })).toBeChecked();
+  await expect(page.locator('.preset-toggle input')).not.toBeChecked();
   await expect(page.locator('#install-fallback-url')).toHaveValue('https://example.com/alerts.json?token=keep-this-token');
   await page.getByRole('button', { name: 'Check URL', exact: true }).click();
   await expect(page.locator('#install-fallback-url-result')).toHaveText('The server returned HTTP 503. An HTTP 200 response is required.');
@@ -30,7 +31,7 @@ test('language changes preserve form data and consent, translate errors, and per
   await page.getByRole('button', { name: 'English', exact: true }).click();
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-  await expect(page.getByRole('heading', { level: 1 })).toContainText('Your map.');
+  await expect(page.getByRole('heading', { level: 1 })).toContainText('Set up your map');
   expect(errors).toEqual([]);
 });
 
@@ -42,15 +43,16 @@ test('language selection works when persistent storage is unavailable', async ({
   await page.route('**/api/releases', route => route.fulfill({ json: [release] }));
   await page.goto('/');
   await page.getByRole('button', { name: 'English', exact: true }).click();
-  await expect(page.getByRole('heading', { level: 1 })).toContainText('Your map.');
+  await expect(page.getByRole('heading', { level: 1 })).toContainText('Set up your map');
   await page.getByRole('button', { name: 'Українська', exact: true }).click();
-  await expect(page.getByRole('heading', { level: 1 })).toContainText('Твоя карта.');
+  await expect(page.getByRole('heading', { level: 1 })).toContainText('Налаштуй свою карту');
 });
 
 test('installer timezone search and detection preserve the selection when changing language', async ({ page }) => {
   await page.route('**/api/releases', route => route.fulfill({ json: [{ ...release, tag_name: 'v2.1.5', name: 'v2.1.5' }] }));
   await page.goto('/');
   await page.getByRole('radio', { name: /Перше встановлення/ }).check();
+  await page.locator('.setup-options summary').click();
   await page.locator('#install-time-zone-search').fill('New York');
   await page.locator('#install-time-zone').selectOption('America/New_York');
   await page.getByRole('button', { name: 'English', exact: true }).click();

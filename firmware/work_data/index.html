@@ -6,16 +6,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <title>AlarmMini Control</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Manrope:wght@400;500;600;700;800&display=swap"
-    rel="stylesheet">
+  <meta name="theme-color" content="#091328">
   <link rel="stylesheet" href="/style.css">
   <script>
     const LANG = {
       tabs: {
+        wifi: { title: "Як змінити Wi-Fi" },
         overview: { eyebrow: "Огляд системи", title: "Швидкий доступ до стану мапи та налаштувань" },
         label: { eyebrow: "QR / Друк", title: "QR-наклейки та друковані картки" },
         colors: { eyebrow: "Кольори", title: "Кольори станів" },
@@ -175,19 +171,26 @@
 <body class="is-loading auth-locked">
   <div class="loading-screen" id="loadingScreen">
     <div class="loading-panel">
-      <div class="loading-mark">AM</div>
+      <svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+  <path fill="#8bd6ff" d="M1 10 13 4v26L1 36z"/>
+  <path fill="#438dff" d="m15 4 10 6v26l-10-6z"/>
+  <path fill="#ffda73" d="M27 10 39 4v26l-12 6z"/>
+  <path fill="none" stroke="#0a1530" stroke-width="2.6" stroke-linejoin="round" d="M1 22h6l4-8 6 14 5-10 3 4h14"/>
+</svg>
       <div class="loading-title">AlarmMini</div>
       <div class="loading-subtitle">Ініціалізація інтерфейсу та мапи</div>
-      <div class="loading-bar">
-        <div class="loading-bar-fill"></div>
-      </div>
     </div>
   </div>
 
   <div class="auth-overlay" id="loginOverlay">
     <div class="auth-card">
       <div class="language-switcher" role="group" aria-label="Мова / Language" translate="no"><button type="button" data-locale="ua" lang="uk" aria-label="Українська" aria-pressed="true">UA</button><button type="button" data-locale="en" lang="en" aria-label="English" aria-pressed="false">EN</button></div>
-      <div class="auth-mark">AM</div>
+      <svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+  <path fill="#8bd6ff" d="M1 10 13 4v26L1 36z"/>
+  <path fill="#438dff" d="m15 4 10 6v26l-10-6z"/>
+  <path fill="#ffda73" d="M27 10 39 4v26l-12 6z"/>
+  <path fill="none" stroke="#0a1530" stroke-width="2.6" stroke-linejoin="round" d="M1 22h6l4-8 6 14 5-10 3 4h14"/>
+</svg>
       <h1 class="auth-title">Вхід в адмін-панель</h1>
       <p class="auth-subtitle">Введи пароль адміністратора, щоб відкрити налаштування мапи, LED та системних функцій.
       </p>
@@ -197,36 +200,51 @@
           placeholder="Введи пароль">
         <button class="auth-submit" type="submit" id="loginBtn">Увійти</button>
       </form>
-      <div class="auth-error" id="loginError"></div>
+      <div class="auth-error" role="alert" id="loginError"></div>
     </div>
   </div>
 
-  <main class="workspace container-fluid px-3 py-3">
-    <div class="row g-3 align-items-start">
-      <aside class="sidebar col-12 col-lg-4 col-xl-3">
+  <main class="workspace">
+      <aside class="sidebar">
         <div class="sidebar-top">
-          <div class="brand-row">
-            <div class="brand-mark">AM</div>
-            <div class="brand-copy">
-              <div class="brand-title">AlarmMini</div>
-              <div class="brand-subtitle">Map Controller</div>
-            </div>
-          </div>
+          <div class="brand-row"><svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+  <path fill="#8bd6ff" d="M1 10 13 4v26L1 36z"/>
+  <path fill="#438dff" d="m15 4 10 6v26l-10-6z"/>
+  <path fill="#ffda73" d="M27 10 39 4v26l-12 6z"/>
+  <path fill="none" stroke="#0a1530" stroke-width="2.6" stroke-linejoin="round" d="M1 22h6l4-8 6 14 5-10 3 4h14"/>
+</svg><strong>AlarmMini</strong></div>
           <div class="language-switcher" role="group" aria-label="Мова / Language" translate="no"><button type="button" data-locale="ua" lang="uk" aria-label="Українська" aria-pressed="true">UA</button><button type="button" data-locale="en" lang="en" aria-label="English" aria-pressed="false">EN</button></div>
           <a class="device-chip" id="deviceBadge" href="#" title="Відкрити пристрій за mDNS-адресою">
             <span class="device-dot" id="deviceDot"></span>
-            <span class="device-chip-text" id="deviceName" translate="no">connecting...</span>
+            <span class="device-chip-text" id="deviceName" translate="no">…</span>
           </a>
         </div>
 
-        <nav class="sidebar-nav" id="sidebarNav">
-          <button class="nav-tab active" type="button" data-tab="overview">Огляд</button>
-          <button class="nav-tab" type="button" data-tab="label">QR / Друк</button>
-          <button class="nav-tab" type="button" data-tab="colors">Кольори</button>
-          <button class="nav-tab" type="button" data-tab="night">Нічний режим</button>
-          <button class="nav-tab" type="button" data-tab="mqtt">Джерела даних</button>
-          <button class="nav-tab" type="button" data-tab="system">Система</button>
-          <button class="nav-tab nav-tab-accent" type="button" data-tab="calibration">Калібрування</button>
+        <nav class="sidebar-nav" id="sidebarNav" aria-label="Розділи панелі">
+          <button class="nav-tab active" type="button" data-tab="overview" aria-controls="tab-overview">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/></svg><span>Огляд</span>
+          </button>
+          <button class="nav-tab" type="button" data-tab="wifi" aria-controls="tab-wifi">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-4 8 0M12 20h.1"/></svg><span>Wi-Fi</span>
+          </button>
+          <button class="nav-tab" type="button" data-tab="colors" aria-controls="tab-colors">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c4 0-1-6 4-6h2c6 0 3-12-6-12zM7 12h.2M10 8h.2M15 8h.2M18 11h.2"/></svg><span>Кольори</span>
+          </button>
+          <button class="nav-tab" type="button" data-tab="night" aria-controls="tab-night">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11z"/></svg><span>Нічний режим</span>
+          </button>
+          <button class="nav-tab" type="button" data-tab="mqtt" aria-controls="tab-mqtt">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0M7 7q-5 5 0 10M17 7q5 5 0 10M4 4q-8 8 0 16M20 4q8 8 0 16"/></svg><span>Джерела даних</span>
+          </button>
+          <button class="nav-tab" type="button" data-tab="calibration" aria-controls="tab-calibration">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 18h9m4 0h3M9 4h4v4H9zM13 16h4v4h-4zM4 12h16"/></svg><span>Калібрування</span>
+          </button>
+          <button class="nav-tab" type="button" data-tab="label" aria-controls="tab-label">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4m-7 3v1m7-7v.2m-3 6.8h3"/></svg><span>QR / Друк</span>
+          </button>
+          <button class="nav-tab" type="button" data-tab="system" aria-controls="tab-system">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v13H3zM12 17v3m-5 1h10M7 9l2 2-2 2m5 0h3"/></svg><span>Система</span>
+          </button>
         </nav>
 
         <details class="sidebar-tools" open>
@@ -252,35 +270,56 @@
         <button class="sidebar-action sidebar-action-primary hidden" id="saveBtn" onclick="save()" type="button" disabled>Зберегти</button>
       </aside>
 
-      <section class="content-area col-12 col-lg-8 col-xl-9">
-        <header class="content-header">
-          <div>
-            <div class="content-eyebrow" id="contentEyebrow">Огляд системи</div>
-            <h1 class="content-title" id="contentTitle">Швидкий доступ до стану мапи та налаштувань</h1>
-          </div>
-        </header>
-
-        <div class="content-stack d-flex flex-column gap-3">
+      <section class="content-area">
+        <div class="content-stack">
           <section class="content-pane active" id="tab-overview">
-            <article class="panel-card panel-card-map">
-              <div class="panel-card-head">
-                <div>
-                  <div class="panel-label">Попередній перегляд мапи</div>
-                  <h2 class="panel-title">Поточний стан тривог</h2>
-                </div>
-                <div class="panel-badge" id="mapStatusText">Завантаження мапи...</div>
+            <article class="map-stage">
+              <header class="map-title">
+                <h1>Мапа тривог</h1>
+                <span id="healthData" role="status">Перевіряємо дані…</span>
+              </header>
+              <p class="warning" id="mapNotice" hidden></p>
+              <div class="map-preview-wrap" id="mapPreviewWrap" aria-hidden="true">
+                <div class="map-preview-empty" id="mapStatusText">Завантаження мапи...</div>
               </div>
-              <p class="panel-text">Ця мапа лише показує, які області зараз у тривозі. Для привʼязки LED переходь у
-                вкладку калібрування.</p>
-              <div class="health-strip">
-                <div class="health-item" id="healthWifi">Wi-Fi: ...</div>
-                <div class="health-item" id="healthMqtt">Джерело: ...</div>
-                <div class="health-item" id="healthData">Дані: ...</div>
-                <button class="inline-btn inline-btn-primary" type="button" onclick="runSelfTest()">Самотест</button>
-              </div>
-              <div class="map-preview-wrap" id="mapPreviewWrap">
-                <div class="map-preview-empty">Мапа ще не завантажена</div>
-              </div>
+              <p id="readingDetail" role="status" hidden></p>
+              <div id="legend"></div>
+              <details class="regions">
+                <summary>Стани областей</summary>
+                <ul id="regionReadings"></ul>
+              </details>
+            </article>
+            <aside class="connection">
+              <h2>Підключення</h2>
+              <dl>
+                <div><dt>Wi-Fi</dt><dd id="healthWifi">—</dd></div>
+                <div><dt>Інтернет</dt><dd id="healthInternet">—</dd></div>
+                <div><dt>Джерело</dt><dd id="healthMqtt">—</dd></div>
+              </dl>
+              <button class="primary" id="wifiHelp" type="button" data-open="wifi">Змінити Wi-Fi</button>
+              <button type="button" data-open="mqtt">Джерела даних</button>
+              <button type="button" onclick="runSelfTest()">Самотест</button>
+              <div class="device-meta"><span>Прошивка</span> <span id="fwVersion" translate="no"></span></div>
+            </aside>
+          </section>
+          <section class="content-pane" id="tab-wifi">
+            <article class="panel-card guide">
+              <h2>Як змінити Wi-Fi</h2>
+              <p>Після заміни роутера не скидай налаштування. Нову мережу пристрій збереже лише після успішного підключення.</p>
+              <ol>
+                <li><strong>Вимкни стару мережу</strong>
+                  <p>Залиш AlarmMini увімкненим. Приблизно через 30 секунд без Wi-Fi з’явиться точка налаштування.</p>
+                </li>
+                <li><strong>Підключи телефон до точки AlarmMini</strong>
+                  <p><b id="setupName" translate="no"></b></p>
+                  <p>Залишайся в цій мережі без інтернету. Якщо сторінка не відкриється автоматично, введи в браузері:</p>
+                  <b translate="no">http://192.168.4.1/</b>
+                </li>
+                <li><strong>Вкажи нову мережу 2,4 ГГц</strong>
+                  <p>Введи назву й пароль роутера. Дочекайся IP-адреси, підключи телефон до нової мережі та відкрий цю адресу.</p>
+                </li>
+              </ol>
+              <button type="button" data-open="label">QR-код точки доступу</button>
             </article>
           </section>
 
@@ -288,7 +327,7 @@
             <article class="panel-card panel-card-label">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-label">QR наклейки</div>
+                  <div class="panel-label" hidden>QR наклейки</div>
                   <h2 class="panel-title">Дві окремі компактні картки</h2>
                 </div>
               </div>
@@ -351,7 +390,7 @@
           <section class="content-pane" id="tab-colors">
             <article class="panel-card settings-panel">
               <div class="panel-card-head">
-                <div><div class="panel-label">Кольори станів</div><h2 class="panel-title">Кожному стану — свій колір</h2></div>
+                <div><div class="panel-label" hidden>Кольори станів</div><h2 class="panel-title">Кожному стану — свій колір</h2></div>
               </div>
               <p class="panel-text">Колір і яскравість окремо для дня та ночі. Можна вставити <code>rgba(255, 160, 0, 0.5)</code>: RGB від 0 до 255, A від 0 до 1 задає яскравість. Додай до 16 станів із кодами 2–255. Для неналаштованих станів використовується колір стану 1.</p>
               <div id="stateColors"></div>
@@ -367,7 +406,7 @@
             <article class="panel-card settings-panel">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-label">Нічний режим</div>
+                  <div class="panel-label" hidden>Нічний режим</div>
                   <h2 class="panel-title">Автоматичне обмеження яскравості вночі</h2>
                 </div>
               </div>
@@ -405,7 +444,7 @@
             <article class="panel-card settings-panel">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-label">MQTT</div>
+                  <div class="panel-label" hidden>MQTT</div>
                   <h2 class="panel-title">Підключення до брокера</h2>
                 </div>
               </div>
@@ -459,22 +498,20 @@
             <article class="panel-card">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-label">Система</div>
+                  <div class="panel-label" hidden>Система</div>
                   <h2 class="panel-title">Доступ та синхронізація часу</h2>
                 </div>
               </div>
               <div class="settings-row">
                 <div>
                   <div class="row-label">Пароль адміністратора</div>
-                  <div class="row-sub">WEB LOGIN PASSWORD</div>
                 </div>
-                <input type="text" id="adminPassword" class="field-input compact-input" readonly
+                <input type="text" aria-label="Пароль адміністратора" id="adminPassword" class="field-input compact-input" readonly
                   data-label-id="systemAdminPasswordLabel">
               </div>
               <div class="settings-row" id="deviceInfoRow" style="display:none;">
                 <div>
                   <div class="row-label">mDNS адреса</div>
-                  <div class="row-sub">LOCAL HOSTNAME</div>
                 </div>
                 <a id="mdnsLink" translate="no" href="#" class="inline-link" target="_blank" rel="noreferrer"
                   data-label-id="systemMdnsLabel"></a>
@@ -482,21 +519,18 @@
               <div class="settings-row">
                 <div>
                   <div class="row-label">IP адреса</div>
-                  <div class="row-sub">DEVICE IP</div>
                 </div>
                 <span id="deviceIp" translate="no" class="inline-value" data-label-id="systemIpLabel">-</span>
               </div>
               <div class="settings-row">
                 <div>
                   <div class="row-label">URL для наклейки</div>
-                  <div class="row-sub">PRINT LABEL LINK</div>
                 </div>
                 <span id="labelMdnsMirror" translate="no" class="inline-value" data-label-id="systemLabelUrlLabel">-</span>
               </div>
               <div class="settings-row">
                 <div>
                   <div class="row-label">Пін стрічки</div>
-                  <div class="row-sub">WS2812 / DATA PIN</div>
                 </div>
                 <span id="ledPinValue" class="inline-value" data-label-id="systemLedPinLabel">-</span>
               </div>
@@ -505,16 +539,16 @@
                 <div class="row-sub">Якщо поле порожнє, використовується значення за замовчуванням.</div>
                 <div class="form-grid row g-3">
                   <div class="col-12 col-md-6">
-                    <label class="field-label">NTP 1</label>
+                    <label for="ntpServer1" class="field-label">NTP 1</label>
                     <input type="text" id="ntpServer1" placeholder="pool.ntp.org" class="field-input">
                   </div>
                   <div class="col-12 col-md-6">
-                    <label class="field-label">NTP 2</label>
+                    <label for="ntpServer2" class="field-label">NTP 2</label>
                     <input type="text" id="ntpServer2" placeholder="time.nist.gov" class="field-input">
                   </div>
                 </div>
                 <div>
-                  <label class="field-label">NTP 3</label>
+                  <label for="ntpServer3" class="field-label">NTP 3</label>
                   <input type="text" id="ntpServer3" placeholder="time.google.com" class="field-input">
                 </div>
               </div>
@@ -525,13 +559,13 @@
             <article class="panel-card">
               <div class="panel-card-head">
                 <div>
-                  <div class="panel-label">Калібрування</div>
+                  <div class="panel-label" hidden>Калібрування</div>
                   <h2 class="panel-title">Привʼязка LED до областей</h2>
                 </div>
                 <div class="panel-actions">
                   <button class="inline-btn inline-btn-primary" id="calStartBtn" onclick="calOpen()"
                     type="button">Почати</button>
-                  <button class="inline-btn" id="calCancelBtn" onclick="calClose()" type="button">Скасувати</button>
+                  <button class="inline-btn" id="calCancelBtn" hidden onclick="calClose()" type="button">Скасувати</button>
                 </div>
               </div>
 
@@ -539,10 +573,6 @@
                 <p class="panel-text">Калібрування працює у двох режимах одночасно: крок за кроком і швидкий перехід по
                   будь-якому LED. Логіка вибору області лишається тією ж самою: мапа, список областей, кнопки
                   назад/далі, підсвітка фізичного LED.</p>
-                <div class="panel-actions panel-actions-pad">
-                  <button class="inline-btn inline-btn-primary" onclick="calOpen()" type="button">Відкрити
-                    калібрування</button>
-                </div>
               </div>
 
               <div id="calWorkspace" class="calibration-workspace hidden">
@@ -589,18 +619,12 @@
 
                       <div class="cal-legend">
                         <div class="cal-legend-item">
-                          <div class="cal-legend-dot"
-                            style="background:rgba(249,115,22,0.55);border:1px solid var(--accent);"></div>
                           Обрано зараз
                         </div>
                         <div class="cal-legend-item">
-                          <div class="cal-legend-dot"
-                            style="background:rgba(34,197,94,0.25);border:1px solid rgba(34,197,94,0.5);"></div>
                           Вже призначено
                         </div>
                         <div class="cal-legend-item">
-                          <div class="cal-legend-dot"
-                            style="background:rgba(59,130,246,0.3);border:1px solid rgba(59,130,246,0.6);"></div>
                           Кілька LED
                         </div>
                       </div>
@@ -624,7 +648,7 @@
                       <div class="cal-quick-card" data-mobile-panel="regions">
                         <div class="cal-quick-head">
                           <div class="cal-quick-title">Швидкий вибір області</div>
-                          <input type="text" id="calRegionSearch" class="field-input cal-region-search"
+                          <input type="text" aria-label="Пошук області..." id="calRegionSearch" class="field-input cal-region-search"
                             placeholder="Пошук області...">
                         </div>
                         <div class="cal-region-list" id="calRegionList"></div>
@@ -668,16 +692,13 @@
 
         <div id="svgSourceStore" hidden></div>
       </section>
-    </div>
   </main>
 
-  <div class="toast" id="toast">
+  <div class="toast" role="status" id="toast">
     <span id="toastIcon"></span>
     <span id="toastMsg"></span>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script src="/i18n-core.js"></script>
   <script src="/i18n.js"></script>
   <script src="/timezones.js"></script>

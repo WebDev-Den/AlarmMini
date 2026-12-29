@@ -30,16 +30,6 @@ const ALERT_POLL_MIN_MS = 8000;
 const ALERT_POLL_MAX_MS = 30000;
 let alertPollIntervalMs = 10000;
 
-const TAB_META = {
-  overview: { eyebrow: UI_LANG.tabs.overview.eyebrow, title: UI_LANG.tabs.overview.title },
-  label: { eyebrow: UI_LANG.tabs.label.eyebrow, title: UI_LANG.tabs.label.title },
-  colors: { eyebrow: UI_LANG.tabs.colors.eyebrow, title: UI_LANG.tabs.colors.title },
-  night: { eyebrow: UI_LANG.tabs.night.eyebrow, title: UI_LANG.tabs.night.title },
-  mqtt: { eyebrow: UI_LANG.tabs.mqtt.eyebrow, title: UI_LANG.tabs.mqtt.title },
-  system: { eyebrow: UI_LANG.tabs.system.eyebrow, title: UI_LANG.tabs.system.title },
-  calibration: { eyebrow: UI_LANG.tabs.calibration.eyebrow, title: UI_LANG.tabs.calibration.title },
-};
-
 const SVG_ID_TO_REGION = { ...UI_LANG.regionsBySvg };
 
 const $ = (id) => document.getElementById(id);
@@ -78,23 +68,11 @@ function applyStaticLang() {
   set("label[for='loginPassword']", UI_LANG.auth.password);
   setAttr("#loginPassword", "placeholder", UI_LANG.auth.placeholder);
   set("#loginBtn", UI_LANG.auth.login);
-  set("[data-tab='overview']", UI_LANG.nav.overview);
-  set("[data-tab='label']", UI_LANG.nav.label);
-  set("[data-tab='colors']", UI_LANG.nav.colors);
-  set("[data-tab='night']", UI_LANG.nav.night);
-  set("[data-tab='system']", UI_LANG.nav.system);
-  set("[data-tab='calibration']", UI_LANG.nav.calibration);
-  set("[data-tab='logs']", UI_LANG.nav.logs);
   set(".sidebar-action[onclick='triggerImportSettings()']", UI_LANG.actions.import);
   set(".sidebar-action[onclick='exportSettings()']", UI_LANG.actions.export);
   set("#restartBtn", UI_LANG.actions.restart);
   set("#logoutBtn", UI_LANG.actions.logout);
   set("#saveBtn", UI_LANG.actions.save);
-  set("#tab-overview .panel-label", UI_LANG.overview.label);
-  set("#tab-overview .panel-title", UI_LANG.overview.title);
-  set("#tab-overview .panel-text", UI_LANG.overview.text);
-  set("#mapStatusText", UI_LANG.overview.loading);
-  set("#mapPreviewWrap .map-preview-empty", UI_LANG.overview.empty);
   set("#tab-label .panel-label", UI_LANG.labels.label);
   set("#tab-label .panel-title", UI_LANG.labels.title);
   set("#tab-label .panel-text", UI_LANG.labels.text);
@@ -130,7 +108,7 @@ function applyStaticLang() {
   set("#calStartBtn", UI_LANG.actions.start);
   set("#calCancelBtn", UI_LANG.actions.cancel);
   set("#calStepHint", UI_LANG.calibration.stepHint);
-  set(".cal-mode-note", UI_LANG.calibration.quickNote);
+  set(".cal-mode-note", "Швидкий перехід по LED");
   set(".cal-mobile-tab[data-view='map']", UI_LANG.calibration.mapTab);
   set(".cal-mobile-tab[data-view='regions']", UI_LANG.calibration.regionsTab);
   set(".cal-selected-caption", UI_LANG.calibration.selected);
@@ -269,8 +247,6 @@ function setAuthLocked(locked, errorMessage = "") {
   document.body.classList.toggle("auth-locked", locked);
   $("loginOverlay").classList.toggle("hidden", !locked);
   window.AlarmI18n.text($("loginError"), errorMessage);
-  if (locked) {
-  }
   if (locked) {
     const remembered = getPersistedAdminPassword();
     if (remembered && !$("loginPassword").value) {
@@ -418,18 +394,20 @@ function storeDirtySnapshot() {
 }
 
 function setActiveTab(tabId) {
-  if (!TAB_META[tabId]) return;
+  if (!Object.hasOwn(UI_LANG.tabs, tabId)) return;
   if (tabId !== "calibration" && calibrationActive) {
     if (!confirm(window.AlarmI18n.t("Калібрування ще активне. Точно вийти з вкладки?"))) return;
     calClose();
   }
 
   activeTab = tabId;
-  document.querySelector(".content-header")?.classList.toggle("settings-header", ["colors", "night", "mqtt"].includes(tabId));
-  document.querySelectorAll(".nav-tab").forEach((button) => button.classList.toggle("active", button.dataset.tab === tabId));
-  document.querySelectorAll(".content-pane").forEach((pane) => pane.classList.toggle("active", pane.id === `tab-${tabId}`));
-  window.AlarmI18n.text($("contentEyebrow"), TAB_META[tabId].eyebrow);
-  window.AlarmI18n.text($("contentTitle"), TAB_META[tabId].title);
+  document.querySelectorAll(".nav-tab").forEach(button => {
+    const selected = button.dataset.tab === tabId;
+    button.classList.toggle("active", selected);
+    if (selected) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  document.querySelectorAll(".content-pane").forEach(pane => pane.classList.toggle("active", pane.id === `tab-${tabId}`));
   if (tabId === "calibration") updateCalibrationMobilePanels();
   if (tabId === "logs") refreshLogs();
 }
@@ -442,6 +420,7 @@ function updateCalibrationMobilePanels() {
   const mobile = isMobileCalibrationLayout();
   document.querySelectorAll(".cal-mobile-tab").forEach((button) => {
     button.classList.toggle("active", button.dataset.view === calibrationMobileView);
+    button.setAttribute("aria-pressed", String(button.dataset.view === calibrationMobileView));
   });
   document.querySelectorAll("[data-mobile-panel]").forEach((panel) => {
     if (!mobile) {
@@ -590,39 +569,116 @@ function roundedRect(ctx, x, y, width, height, radius) {
   ctx.closePath();
 }
 
-async function createQrRenderable(text, size) {
-  if (!window.QRCode) return null;
+// Self-contained byte-mode QR for the two printable labels. Level M, mask 0.
+// Only the sizes needed by the AP credentials and the URL-encoded login are included.
+function labelQr(text) {
+  const bytes = new TextEncoder().encode(text);
+  const [version, capacity, blocks, parity, centers] = [
+    [5, 86, 2, 24, [6, 30]],
+    [8, 154, 4, 22, [6, 24, 42]],
+    [12, 290, 8, 22, [6, 32, 58]],
+    [16, 453, 10, 28, [6, 26, 50, 74]],
+  ].find(([v, n]) => bytes.length <= n - (v < 10 ? 2 : 3)) || [];
+  if (!version) throw new Error("Label too long");
+  const bits = [];
+  function append(value, length) {
+    for (let i = length - 1; i >= 0; i--) bits.push((value >> i) & 1);
+  }
+  append(4, 4);
+  append(bytes.length, version < 10 ? 8 : 16);
+  bytes.forEach(byte => append(byte, 8));
+  append(0, 4);
+  for (let i = 0; bits.length < capacity * 8; i++) append(i % 2 ? 17 : 236, 8);
+  const data = Array.from({length:capacity}, (_, i) => bits.slice(i * 8, i * 8 + 8).reduce((n, b) => n * 2 + b));
 
-  const host = document.createElement("div");
-  host.style.position = "fixed";
-  host.style.left = "-9999px";
-  host.style.top = "0";
-  document.body.appendChild(host);
+  // Reed-Solomon error correction over GF(256), then column-wise interleaving.
+  function product(a, b) {
+    let result = 0;
+    while (b) {
+      if (b & 1) result ^= a;
+      b >>= 1;
+      a = (a << 1) ^ (a & 128 ? 0x11d : 0);
+    }
+    return result;
+  }
+  let generator = [1];
+  for (let i = 0, root = 1; i < parity; i++, root = product(root, 2)) {
+    generator = [...generator, 0].map((n, k) => n ^ product(generator[k - 1] || 0, root));
+  }
+  const groups = [], checks = [];
+  for (let remaining = blocks; remaining; remaining--) {
+    const group = data.splice(0, Math.floor(data.length / remaining));
+    groups.push(group);
+    let check = Array(parity).fill(0);
+    for (const value of group) {
+      const high = check.shift() ^ value;
+      check.push(0);
+      check = check.map((n, k) => n ^ product(generator[k + 1], high));
+    }
+    checks.push(check);
+  }
+  bits.length = 0;
+  for (const rows of [groups, checks]) {
+    for (let i = 0; i < rows[blocks - 1].length; i++) {
+      for (const row of rows) if (i < row.length) append(row[i], 8);
+    }
+  }
 
-  new QRCode(host, {
-    text,
-    width: size,
-    height: size,
-    colorDark: "#0b2a4f",
-    colorLight: "#ffffff",
-    correctLevel: QRCode.CorrectLevel.M,
-  });
-
-  return new Promise((resolve, reject) => {
-    setTimeout(() => {
-      const canvas = host.querySelector("canvas");
-      const img = host.querySelector("img");
-      if (canvas) return resolve({ node: canvas, cleanup: () => host.remove() });
-      if (img) {
-        if (img.complete) return resolve({ node: img, cleanup: () => host.remove() });
-        img.onload = () => resolve({ node: img, cleanup: () => host.remove() });
-        img.onerror = () => reject(new Error("QR image load failed"));
-        return;
+  const size = 17 + 4 * version;
+  const modules = Array.from({length:size}, () => Array(size).fill(null));
+  function square(x, y, radius) {
+    for (let i = -radius; i <= radius; i++) for (let j = -radius; j <= radius; j++) {
+      if (modules[y + i]?.[x + j] !== undefined) {
+        const d = Math.max(Math.abs(i), Math.abs(j));
+        modules[y + i][x + j] = Number(radius === 4 ? d !== 4 && d !== 2 : d !== 1);
       }
-      host.remove();
-      reject(new Error("QR render timeout"));
-    }, 0);
-  });
+    }
+  }
+  square(3, 3, 4);
+  square(size - 4, 3, 4);
+  square(3, size - 4, 4);
+  for (const x of centers) for (const y of centers) if (modules[y][x] === null) square(x, y, 2);
+  for (let k = 8; k < size - 8; k++) {
+    modules[6][k] ??= 1 - k % 2;
+    modules[k][6] ??= 1 - k % 2;
+  }
+  if (version >= 7) {
+    let remainder = version << 12;
+    for (let k = 5; k >= 0; k--) if (remainder & (4096 << k)) remainder ^= 0x1f25 << k;
+    const code = (version << 12) | remainder;
+    for (let i = 0; i < 18; i++) {
+      const x = size - 11 + i % 3, y = Math.floor(i / 3);
+      modules[y][x] = modules[x][y] = (code >> i) & 1;
+    }
+  }
+  for (let i = 0; i < 15; i++) {
+    const bit = (0x5412 >> i) & 1;
+    modules[i < 6 ? i : i < 8 ? i + 1 : size - 15 + i][8] = bit;
+    modules[8][i < 8 ? size - 1 - i : i === 8 ? 7 : 14 - i] = bit;
+  }
+  modules[size - 8][8] = 1;
+  let index = 0, up = true;
+  for (let right = size - 1; right > 0; right -= 2) {
+    if (right === 6) right--;
+    for (let i = 0; i < size; i++) {
+      const y = up ? size - 1 - i : i;
+      for (const x of [right, right - 1]) {
+        if (modules[y][x] === null) modules[y][x] = (bits[index++] || 0) ^ (1 - (x + y) % 2);
+      }
+    }
+    up = !up;
+  }
+  return modules;
+}
+
+function drawLabelQr(ctx, text, left, top, size) {
+  const matrix = labelQr(text);
+  const unit = Math.floor((size + 18) / (matrix.length + 8));
+  const inset = Math.floor((size - unit * matrix.length) / 2);
+  ctx.fillStyle = "#0b2a4f";
+  matrix.forEach((row, y) => row.forEach((bit, x) => {
+    if (bit) ctx.fillRect(left + inset + x * unit, top + inset + y * unit, unit, unit);
+  }));
 }
 
 async function renderSingleLabel(canvasId, options) {
@@ -635,7 +691,6 @@ async function renderSingleLabel(canvasId, options) {
   const padding = 14;
   const qrSize = 168;
   const textWidth = width - qrSize - padding * 3 - 6;
-  const qr = await createQrRenderable(options.qrText || "", qrSize).catch(() => null);
 
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = "#ffffff";
@@ -649,7 +704,7 @@ async function renderSingleLabel(canvasId, options) {
   ctx.stroke();
 
   ctx.fillStyle = "#0b2a4f";
-  ctx.font = "700 26px Manrope, sans-serif";
+  ctx.font = "700 26px Segoe UI, sans-serif";
   ctx.fillText(window.AlarmI18n.t(options.title || ""), padding, 40, textWidth);
 
   const qrX = width - padding - qrSize;
@@ -659,16 +714,16 @@ async function renderSingleLabel(canvasId, options) {
   ctx.fill();
   ctx.strokeStyle = "#d9e3ef";
   ctx.stroke();
-  if (qr?.node) ctx.drawImage(qr.node, qrX, qrY, qrSize, qrSize);
+  drawLabelQr(ctx, options.qrText, qrX, qrY, qrSize);
 
   let lineY = 98;
   (options.lines || []).forEach(([label, value]) => {
     ctx.fillStyle = "#6b7f97";
-    ctx.font = "700 10px JetBrains Mono, monospace";
+    ctx.font = "700 10px Consolas, monospace";
     ctx.fillText(window.AlarmI18n.t(String(label)).toUpperCase(), padding, lineY);
     lineY += 24;
     ctx.fillStyle = "#102c4b";
-    ctx.font = "700 16px Manrope, sans-serif";
+    ctx.font = "700 16px Segoe UI, sans-serif";
     const displayValue = options.noPassword && label === "Пароль" ? window.AlarmI18n.t("Без пароля") : String(value || "-");
     ctx.fillText(displayValue, padding, lineY, textWidth);
     lineY += 48;
@@ -676,7 +731,6 @@ async function renderSingleLabel(canvasId, options) {
 
   const preview = $(`${canvasId.replace("Canvas", "Preview")}`);
   if (preview) preview.src = canvas.toDataURL("image/png");
-  qr?.cleanup?.();
 }
 
 function downloadCanvas(canvasId, filename) {
@@ -716,6 +770,8 @@ function applyDeviceInfo(info) {
   adminLabelDownloadName = `${mdnsHost || hostname || "alarmmini"}-admin.png`;
   apLabelDownloadName = `${mdnsHost || hostname || "alarmmini"}-ap.png`;
 
+  setText("setupName", apSsid);
+  setText("fwVersion", firmwareVersion);
   setText("deviceName", mdnsHost || "device");
   setText("deviceIp", ip);
   setText("labelMdns", mdnsUrl);
@@ -1183,6 +1239,7 @@ async function ensureMapLoaded() {
   if (!response.ok) throw new Error(`map.svg -> ${response.status}`);
   const doc = new DOMParser().parseFromString(await response.text(), "image/svg+xml");
   const svg = doc.documentElement;
+  if (svg.localName !== "svg" || !svg.querySelector("path[id]")) throw new Error("Invalid map.svg");
   svg.id = "ukraine-map";
   ensureSvgViewBox(svg);
   svg.removeAttribute("width");
@@ -1190,7 +1247,7 @@ async function ensureMapLoaded() {
   svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
   store.replaceChildren(svg);
   refreshMapPreview();
-  window.AlarmI18n.text($("mapStatusText"), UI_LANG.overview.ready);
+
 }
 
 function getAssignmentStats(sourceMap = gLedMap, total = MAX_LEDS) {
@@ -1202,32 +1259,75 @@ function getAssignmentStats(sourceMap = gLedMap, total = MAX_LEDS) {
   return counts;
 }
 
+// Do not interpret a missing reading, a saved snapshot or a failed request as all clear.
+// Tryvoha retains the last Crimea byte on the device; it is not a new reading.
+function reading(region) {
+  const state = currentAlerts[REGIONS.indexOf(region)];
+  if (!latestRuntimeHealth?.alertsFresh || !Number.isInteger(state) ||
+      (latestRuntimeHealth.alertsSource === "tryvoha" && region === SVG_ID_TO_REGION["UA-43"])) return null;
+  return state;
+}
+
+function stateLabel(state) {
+  return state === null ? "Немає даних" : state === 0 ? "Відбій" : state === 1 ? "Тривога" : `Стан ${state}`;
+}
+
+function stateColor(state) {
+  if (state === null) return "#506686";
+  const color = customStateColors[state] || customStateColors[1];
+  return rgbToHex(...color);
+}
+
+let selectedRegion = "";
+
 function applyPreviewClasses(svg) {
-  svg.querySelectorAll("path[id]").forEach((path) => {
-    const regionName = SVG_ID_TO_REGION[path.id];
-    path.className.baseVal = "";
-    if (!regionName) {
-      path.classList.add("safe");
-      return;
-    }
-    const state = Number(currentAlerts[REGIONS.indexOf(regionName)] || 0);
-    path.classList.add(state === 1 ? "map-region-alert" : "map-region-clear");
-    const rgba = customStateColors[state] || customStateColors[1] || [255, 0, 0, 255];
-    path.style.fill = rgba ? rgbToHex(rgba[0], rgba[1], rgba[2]) : "";
-    path.style.stroke = rgba ? path.style.fill : "";
-    window.AlarmI18n.attribute(path, "aria-label", `${regionName}: стан ${state}`);
+  svg.querySelectorAll("path[id]").forEach(path => {
+    const id = { "UA-30": "UA-32", "UA-40": "UA-43" }[path.id] || path.id;
+    const region = SVG_ID_TO_REGION[id];
+    const state = reading(region);
+    path.className.baseVal = state === null ? "unknown" : state === 0 ? "map-region-clear" : "map-region-alert";
+    path.style.fill = stateColor(state);
+    path.classList.toggle("selected-region", region === selectedRegion);
+    path.dataset.region = region;
+    path.removeAttribute("title");
     let title = path.querySelector("title");
     if (!title) { title = document.createElementNS("http://www.w3.org/2000/svg", "title"); path.appendChild(title); }
-    window.AlarmI18n.text(title, `${regionName}: стан ${state}`);
+    title.textContent = `${window.AlarmI18n.t(region)}: ${window.AlarmI18n.t(stateLabel(state))}`;
   });
+}
+
+function renderReadings() {
+  const detail = $("readingDetail");
+  detail.hidden = !selectedRegion;
+  const text = selectedRegion ? `${window.AlarmI18n.t(selectedRegion)}: ${window.AlarmI18n.t(stateLabel(reading(selectedRegion)))}` : "";
+  if (detail.textContent !== text) detail.textContent = text;
+  const states = new Set();
+  const item = (state, name) => {
+    const row = document.createElement(name ? "li" : "span");
+    row.style.setProperty("--dot", stateColor(state));
+    if (name) {
+      const region = document.createElement("span");
+      window.AlarmI18n.text(region, name);
+      row.append(region);
+    }
+    const value = document.createElement("b");
+    window.AlarmI18n.text(value, stateLabel(state));
+    row.append(value);
+    return row;
+  };
+  $("regionReadings").replaceChildren(...REGIONS.map(region => {
+    const state = reading(region);
+    states.add(state);
+    return item(state, region);
+  }));
+  $("legend").replaceChildren(...Array.from(states, state => item(state)));
 }
 
 function setHealthChip(id, ok, text) {
   const el = $(id);
   if (!el) return;
-  window.AlarmI18n.text(el, text);
-  el.style.borderColor = ok ? "rgba(123,228,149,.45)" : "rgba(255,107,107,.45)";
-  el.style.color = ok ? "var(--green)" : "var(--danger)";
+  if (el.textContent !== window.AlarmI18n.t(text)) window.AlarmI18n.text(el, text);
+  el.setAttribute("data-tone", ok ? "ok" : "warn");
 }
 
 function updateDataSource(source, fresh) {
@@ -1236,27 +1336,35 @@ function updateDataSource(source, fresh) {
   $("sourceTryvoha").classList.toggle("is-active", activeSource === "tryvoha");
   $("sourceCustom").classList.toggle("is-active", activeSource === "http");
   const name = { mqtt: "MQTT", tryvoha: "Tryvoha", http: "HTTP API" }[activeSource];
-  window.AlarmI18n.text($("dataSourceStatus"), name ? `Активне джерело: ${name}` : "Немає актуальних даних");
-  setHealthChip("healthMqtt", Boolean(name), name ? `Джерело: ${name}` : "Джерело: немає даних");
+  if (!name) window.AlarmI18n.text($("dataSourceStatus"), "Немає актуальних даних");
+  else window.AlarmI18n.text($("dataSourceStatus"), `Активне джерело: ${name}`);
+  setHealthChip("healthMqtt", Boolean(name), name || "Немає даних");
 }
 
-async function updateRuntimeHealth() {
-  if (!currentSessionReady) return;
-  try {
-    const health = await fetchJson("/health");
-    latestRuntimeHealth = health;
-    const wifiOk = Boolean(health.wifiConnected);
-    const dataFresh = health.alertsFresh ?? health.mqttDataStale === false;
-    setHealthChip("healthWifi", wifiOk, `Wi-Fi: ${wifiOk ? "OK" : "Немає"}`);
-    updateDataSource(health.alertsSource, dataFresh);
-    setHealthChip("healthData", dataFresh, `Дані: ${dataFresh ? "Актуальні" : "Застарілі"}`);
-  } catch (_) {
-    setHealthChip("healthWifi", false, "Wi-Fi: помилка");
-    updateDataSource("", false);
-    window.AlarmI18n.text($("dataSourceStatus"), "Не вдалося перевірити джерело даних");
-    setHealthChip("healthMqtt", false, "Джерело: помилка");
-    setHealthChip("healthData", false, "Дані: помилка");
+function displayHealth(health, received) {
+  const source = health?.alertsSource;
+  const valid = ["mqtt", "tryvoha", "http"].includes(source);
+  const fresh = valid && health.alertsFresh === true;
+  const stale = source === "saved" || (valid && health.alertsFresh === false);
+  latestRuntimeHealth = fresh && received ? health : null;
+  for (const [id, connected] of [["healthWifi", health?.wifiConnected], ["healthInternet", health?.internetConnected]]) {
+    setHealthChip(id, connected === true, connected == null ? "Невідомо" : connected ? "Підключено" : "Відключено");
   }
+  updateDataSource(source, fresh);
+  $("deviceDot").classList.toggle("online", Boolean(health));
+  if (!health) window.AlarmI18n.text($("dataSourceStatus"), "Не вдалося перевірити джерело даних");
+  setHealthChip("healthData", latestRuntimeHealth, latestRuntimeHealth ? "Дані актуальні" : stale ? "Застарілі дані" : "Дані недоступні");
+  const note = latestRuntimeHealth ? (source === "tryvoha" ? "Tryvoha не оновлює дані для Криму." : "") :
+    source === "saved" ? "Збережена мапа застаріла. Перевір офіційні сповіщення." : "Немає актуальної мапи. Перевір офіційні сповіщення.";
+  $("mapNotice").hidden = !note;
+  window.AlarmI18n.text($("mapNotice"), note);
+  refreshMapPreview();
+}
+
+async function updateRuntimeHealth(received = false) {
+  if (!currentSessionReady) return;
+  const health = await fetchJson("/health", {signal: window.AbortSignal?.timeout?.(8000)}).catch(() => null);
+  if (currentSessionReady) displayHealth(health, received);
 }
 
 async function runSelfTest() {
@@ -1267,7 +1375,7 @@ async function runSelfTest() {
       ? "Самотест пройдено"
       : "Самотест: є проблеми (див. індикатори)";
     showToast(summary, !ok);
-    await updateRuntimeHealth();
+    await updateAlertsOnWeb();
   } catch (error) {
     console.error(error);
     showToast("Самотест не вдався", true);
@@ -1275,37 +1383,49 @@ async function runSelfTest() {
 }
 
 function refreshMapPreview() {
-  const sourceSvg = $("svgSourceStore").querySelector("svg");
-  if (!sourceSvg) return;
-  const svg = sourceSvg.cloneNode(true);
-  svg.removeAttribute("id");
-  applyPreviewClasses(svg);
-  $("mapPreviewWrap").replaceChildren(svg);
+  const wrap = $("mapPreviewWrap");
+  let svg = wrap.querySelector("svg");
+  if (!svg) {
+    const source = $("svgSourceStore").querySelector("svg");
+    if (source) {
+      svg = source.cloneNode(true);
+      svg.removeAttribute("id");
+      svg.addEventListener("click", event => {
+        const region = event.target.dataset.region;
+        selectedRegion = region && selectedRegion !== region ? region : "";
+        refreshMapPreview();
+      });
+      wrap.replaceChildren(svg);
+    }
+  }
+  if (svg) applyPreviewClasses(svg);
+  renderReadings();
 }
 
-function scheduleAlertsPolling(delayMs = alertPollIntervalMs) {
-  if (alertPollTimer) clearTimeout(alertPollTimer);
-  if (!currentSessionReady) return;
-  alertPollTimer = setTimeout(() => {
-    void updateAlertsOnWeb();
-  }, delayMs);
-}
-
+let polling = false;
 async function updateAlertsOnWeb() {
-  if (!REGIONS.length || !currentSessionReady) return;
+  if (!REGIONS.length || !currentSessionReady || polling) return;
+  polling = true;
+  clearTimeout(alertPollTimer);
   try {
-    const response = await fetch("/api/alerts", { cache: "no-store", credentials: "same-origin" });
-    if (response.status === 401) throw Object.assign(new Error("Unauthorized"), { status: 401 });
-    const alerts = await response.json();
-    currentAlerts = Array.isArray(alerts) ? alerts : [];
-    refreshMapPreview();
+    const alerts = await fetchJson("/api/alerts", {signal: window.AbortSignal?.timeout?.(8000)});
+    if (!Array.isArray(alerts) || alerts.length !== 25 || !alerts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      throw new Error("Invalid alert data");
+    }
+    currentAlerts = alerts;
+    await updateRuntimeHealth(true);
     alertPollIntervalMs = ALERT_POLL_MIN_MS;
-    void updateRuntimeHealth();
   } catch (error) {
+    currentAlerts = [];
+    displayHealth(null, false);
     alertPollIntervalMs = Math.min(ALERT_POLL_MAX_MS, alertPollIntervalMs + 4000);
-    if (error.status === 401) setAuthLocked(true, "Сесію завершено. Увійди ще раз.");
+    if (error.status === 401) {
+      currentSessionReady = false;
+      setAuthLocked(true, "Сесію завершено. Увійди ще раз.");
+    } else await updateRuntimeHealth(false);
   } finally {
-    scheduleAlertsPolling();
+    polling = false;
+    if (currentSessionReady) alertPollTimer = setTimeout(updateAlertsOnWeb, alertPollIntervalMs);
   }
 }
 
@@ -1319,6 +1439,7 @@ function updateCalibrationLedButtons(ensureVisible = false) {
     const dot = button.querySelector(".cal-led-grid-dot");
 
     button.classList.toggle("active", isActive);
+    button.setAttribute("aria-pressed", String(isActive));
     button.classList.toggle("assigned", Boolean(region));
     button.classList.toggle("empty", !region);
 
@@ -1327,7 +1448,7 @@ function updateCalibrationLedButtons(ensureVisible = false) {
     if (dot) dot.classList.toggle("assigned", Boolean(region));
 
     if (ensureVisible && isActive) {
-      button.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      button.scrollIntoView({ block: "nearest", behavior: "auto" });
     }
   });
 }
@@ -1336,7 +1457,10 @@ function updateSelectedLabel(ensureLedVisible = false) {
   const value = calTemp[calCurrent] || "";
   window.AlarmI18n.text($("calSelectedRegion"), value || UI_LANG.calibration.unassigned);
   window.AlarmI18n.text($("calCurrentChoice"), value || UI_LANG.calibration.unassigned);
-  document.querySelectorAll(".cal-region-item").forEach((button) => button.classList.toggle("active", button.dataset.region === value));
+  document.querySelectorAll(".cal-region-item").forEach(button => {
+    button.classList.toggle("active", button.dataset.region === value);
+    button.setAttribute("aria-pressed", String(button.dataset.region === value));
+  });
   updateCalibrationLedButtons(ensureLedVisible);
 }
 
@@ -1468,6 +1592,8 @@ function calOpen() {
   if (!MAX_LEDS) return showToast("LED ще не ініціалізовано", true);
   if (!$("svgSourceStore").querySelector("svg")) return showToast("Мапа ще не завантажена", true);
   setActiveTab("calibration");
+  $("calStartBtn").hidden = true;
+  $("calCancelBtn").hidden = false;
   calTotal = MAX_LEDS;
   calCurrent = 0;
   calTemp = { ...gLedMap };
@@ -1482,6 +1608,8 @@ function calOpen() {
 }
 
 function calClose() {
+  $("calStartBtn").hidden = false;
+  $("calCancelBtn").hidden = true;
   calibrationActive = false;
   calibrationMobileView = "map";
   $("calWorkspace").classList.add("hidden");
@@ -1581,7 +1709,27 @@ function restartDevice() {
 
 
 function bindTabs() {
-  document.querySelectorAll(".nav-tab").forEach((button) => button.addEventListener("click", () => setActiveTab(button.dataset.tab)));
+  const tabs = Array.from(document.querySelectorAll(".nav-tab"));
+  $("sidebarNav").addEventListener("keydown", event => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const index = tabs.indexOf(event.target);
+    const next = { ArrowRight:index + 1, ArrowDown:index + 1, ArrowLeft:index - 1, ArrowUp:index - 1,
+      Home:0, End:tabs.length - 1 }[event.key];
+    if (index < 0 || next === undefined) return;
+    event.preventDefault();
+    tabs[(next + tabs.length) % tabs.length].focus();
+  });
+  document.querySelectorAll(".nav-tab, [data-open]").forEach(button => button.addEventListener("click", () => {
+    const target = button.dataset.tab || button.dataset.open;
+    setActiveTab(target);
+    if (target !== activeTab) return;
+    const tab = document.querySelector(".nav-tab.active");
+    tab.scrollIntoView({block:"nearest", inline:"nearest"});
+    if (button.dataset.open) {
+      tab.focus();
+      window.scrollTo(0, 0);
+    }
+  }));
 }
 
 function bindSidebarTools() {
@@ -1615,22 +1763,18 @@ async function bootAuthenticated() {
   MAX_LEDS = info.maxLeds || 0;
   currentSessionReady = true;
   currentConfig.logCategoryBits = info.logCategoryBits || {};
-  applyDeviceInfo(info);
-  await updateRuntimeHealth();
+  latestRuntimeHealth = null;
+  currentAlerts = [];
   const cfg = await fetchJson("/api/config");
   applyConfig(cfg);
   applyDeviceInfo(info);
-  await ensureMapLoaded();
-  storeDirtySnapshot();
-  alertPollIntervalMs = 10000;
-  if (alertPollTimer) {
-    clearTimeout(alertPollTimer);
-    alertPollTimer = null;
+  try { await ensureMapLoaded(); }
+  catch {
+    window.AlarmI18n.text($("mapStatusText"), "Не вдалося завантажити мапу. Стани доступні у списку.");
   }
-  void updateAlertsOnWeb();
-  setTimeout(() => {
-    if (currentSessionReady) void updateAlertsOnWeb();
-  }, 1200);
+  storeDirtySnapshot();
+  alertPollIntervalMs = ALERT_POLL_MIN_MS;
+  await updateAlertsOnWeb();
   clearInterval(logsTimer);
   logsTimer = null;
 }
@@ -1704,6 +1848,13 @@ async function boot() {
   });
   document.addEventListener("languagechange", () => renderTimeZones());
   document.addEventListener("languagechange", filterCalibrationRegionList);
+  document.addEventListener("languagechange", refreshMapPreview);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && currentSessionReady) {
+      displayHealth(null, false);
+      void updateAlertsOnWeb();
+    }
+  });
   document.addEventListener("languagechange", () => {
     labelRenderOptions.forEach((options, canvasId) => {
       void renderSingleLabel(canvasId, options).catch(error => console.error("[label-language]", error));

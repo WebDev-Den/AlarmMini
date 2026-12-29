@@ -6,7 +6,7 @@ import ts from 'typescript';
 const source = readFileSync(new URL('../app/installer.ts', import.meta.url), 'utf8');
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
 const { writeFirmware } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
-const port = {}, manifest = { name: 'AlarmMini', version: 'test', builds: [] };
+const port = {}, manifest = { name: 'AlarmMini', version: 'test', builds: [{chipFamily:'ESP32-C3',parts:[{path:'test.bin',offset:0}]}] };
 
 test('waits for actual writing and final completion on the selected port', async () => {
   let finish;

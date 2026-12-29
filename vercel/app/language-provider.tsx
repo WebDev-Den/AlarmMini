@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 import { DEFAULT_LOCALE, STORAGE_KEY, htmlLanguage, normalizeLocale, translateText, type Locale } from "./lang";
 
 const LanguageContext = createContext({
@@ -10,6 +11,7 @@ const LanguageContext = createContext({
 });
 
 export function LanguageProvider({ children }: { children: React.ReactNode }) {
+  const product = usePathname() === "/product";
   const [locale, updateLocale] = useState<Locale>(DEFAULT_LOCALE);
   useEffect(() => {
     try { updateLocale(normalizeLocale(localStorage.getItem(STORAGE_KEY))); } catch { /* Storage may be disabled. */ }
@@ -22,10 +24,13 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     document.documentElement.lang = htmlLanguage(locale);
     const description = document.querySelector('meta[name="description"]');
-    if (description) description.setAttribute("content", t("Проший ESP32-C3 або ESP8266 через USB. Просте оновлення AlarmMini зі збереженням і перевіркою налаштувань."));
-  }, [locale, t]);
+    if (description) description.setAttribute("content", product
+      ? (locale === "en" ? "AlarmMini LED map of Ukraine. Explore the map and learn how to set it up." : "Світлодіодна карта України AlarmMini. Демонстрація, налаштування та відповіді на запитання.")
+      : t("Проший ESP32-C3 або ESP8266 через USB. Просте оновлення AlarmMini зі збереженням і перевіркою налаштувань."));
+  }, [locale, product, t]);
   return <LanguageContext.Provider value={{ locale, setLocale, t }}>
-    <a className="skip-link" href="#installer">{t("Перейти до прошивання")}</a>
+    {product ? <a className="skip-link" href="#map">{locale === "en" ? "Skip to map" : "Перейти до карти"}</a>
+      : <a className="skip-link" href="#installer">{t("Перейти до прошивання")}</a>}
     {children}
   </LanguageContext.Provider>;
 }

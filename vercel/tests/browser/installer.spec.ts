@@ -9,16 +9,38 @@ test.beforeEach(async ({ page }) => {
 test('safe default, explicit erase consent, and advanced settings stay out of the primary flow', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/api/releases', route => route.fulfill({ json: [{...release,tag_name:'v2.1.8'}] }));
+  await page.addInitScript(() => {
+    const port = { readable: new ReadableStream(), writable: new WritableStream() };
+    Object.defineProperty(navigator, 'serial', { value: { requestPort: async () => port } });
+  });
   await page.goto('/');
-  await expect(page.getByRole('radio', { name: /Оновлення зі збереженням/ })).toBeChecked();
-  await expect(page.getByRole('button', { name: 'Оновити й зберегти налаштування' })).toBeDisabled();
+  await expect(page.locator('input[name=install-mode]').first()).toBeChecked();
+  await expect(page.locator('.flash-primary')).toBeDisabled();
   await expect(page.getByText('Редактор конфігурації', { exact: true })).not.toBeVisible();
   await page.getByRole('radio', { name: /Перше встановлення/ }).check();
+  await page.locator('.next').click();
+  await page.locator('[aria-labelledby=usb-title] .primary').click();
+  await expect(page.locator('.flash-primary')).toBeDisabled();
+  await expect(page.locator('.flash-card')).toContainText('вручну');
+  await page.getByRole('radio', {name:/ESP32-C3/}).check();
   await expect(page.getByRole('checkbox', { name: /Розумію/ })).not.toBeChecked();
   await expect(page.getByRole('button', { name: 'Встановити AlarmMini' })).toBeDisabled();
   await page.getByRole('checkbox', { name: /Розумію/ }).check();
-  await page.getByRole('radio', { name: /Оновлення зі збереженням/ }).check();
+  await expect(page.locator('.flash-primary')).toBeEnabled();
+  await page.getByRole('button', { name: 'English' }).click();
+  await expect(page.getByRole('checkbox', {name:/I understand/})).toBeChecked();
+  await page.getByRole('button', { name: 'Українська' }).click();
+  await page.getByRole('radio', {name:/ESP8266/}).check();
+  await expect(page.getByRole('checkbox', {name:/Розумію/})).not.toBeChecked();
+  await expect(page.locator('.flash-primary')).toBeDisabled();
+  await page.getByRole('checkbox', {name:/Розумію/}).check();
+  await page.getByRole('button', {name: 'Назад'}).click();
+  await page.getByRole('button', {name: 'Назад'}).click();
+  await page.getByRole('radio', { name: /Оновити карту/ }).check();
   await page.getByRole('radio', { name: /Перше встановлення/ }).check();
+  await page.locator('.next').click();
+  await page.locator('[aria-labelledby=usb-title] .primary').click();
   await expect(page.getByRole('checkbox', { name: /Розумію/ })).not.toBeChecked();
   expect(errors).toEqual([]);
 });
@@ -27,8 +49,9 @@ test('unsupported browser explains how to continue and disables USB actions', as
   await page.addInitScript(() => { delete (Navigator.prototype as any).serial; });
   await page.goto('/');
   await expect(page.getByText('Для прошивання відкрий сайт на комп’ютері в Chrome або Edge.', { exact: true })).toBeVisible();
+  await page.locator('.next').click();
   await expect(page.getByRole('button', { name: 'Підключити через USB' })).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Оновити й зберегти налаштування' })).toBeDisabled();
+  await expect(page.locator('.flash-primary')).toBeDisabled();
 });
 
 test('new-device defaults include six states and preconfigured service credentials', async ({ page }) => {
@@ -38,6 +61,7 @@ test('new-device defaults include six states and preconfigured service credentia
   await page.goto('/');
   await expect(page.locator('.new-device-preset')).not.toBeVisible();
   await page.getByRole('radio', {name:/Перше встановлення/}).check();
+  await page.locator('.setup-options summary').click();
   const preset = page.getByRole('checkbox', {name:/Початкові налаштування AlarmMini/});
   await expect(preset).toBeChecked();
   await expect(page.getByRole('list', {name:'Кольори шести станів'}).getByRole('listitem')).toHaveCount(6);
@@ -54,7 +78,7 @@ test('new-device defaults include six states and preconfigured service credentia
   await page.setViewportSize({width:390,height:844});
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await page.screenshot({path:'test-results/installer-preset-mobile.png',fullPage:true});
-  await page.getByRole('radio', {name:/Оновлення зі збереженням/}).check();
+  await page.getByRole('radio', {name:/Оновити карту/}).check();
   await expect(page.locator('.new-device-preset')).not.toBeVisible();
   expect(errors).toEqual([]);
 });
@@ -64,7 +88,7 @@ test('old firmware gives an actionable preset incompatibility before any USB wri
   await expect(page.locator('.release-summary')).toContainText('v2.0.5');
   await page.getByRole('radio', {name:/Перше встановлення/}).check();
   await expect(page.locator('.new-device-preset [role=alert]')).toContainText('2.1.0');
-  await expect(page.getByRole('button',{name:'Встановити AlarmMini'})).toBeDisabled();
+  await expect(page.locator('.flash-primary')).toBeDisabled();
   await page.getByRole('checkbox',{name:/Початкові налаштування AlarmMini/}).uncheck();
   await expect(page.locator('.new-device-preset [role=alert]')).not.toBeVisible();
 });
@@ -72,9 +96,10 @@ test('old firmware gives an actionable preset incompatibility before any USB wri
 test('canceling the port chooser keeps update mode and permits retry', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'serial', { value: { requestPort: async () => { throw new DOMException('No port selected', 'NotFoundError'); } } }));
   await page.goto('/');
-  await page.getByRole('button', { name: 'Підключити через USB' }).click();
+  await page.locator('.next').click();
+  await page.getByRole('button', {name: 'Підключити через USB'}).click();
   await expect(page.getByText(/Порт не вибрано/)).toBeVisible();
-  await expect(page.getByRole('radio', { name: /Оновлення зі збереженням/ })).toBeChecked();
+  await expect(page.locator('input[name=install-mode]').first()).toBeChecked();
   await expect(page.getByRole('button', { name: 'Підключити через USB' })).toBeEnabled();
 });
 
@@ -88,8 +113,10 @@ test('release fetch failure has a working retry', async ({ page }) => {
 });
 
 test('mobile layout remains inside the viewport', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.setViewportSize({ width: 640, height: 844 });
   await page.goto('/');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator('.release-summary')).toContainText('v2.0.5');
   await page.locator('.reserve-settings summary').click();
   await page.locator('#install-fallback-url').fill('https://example.com/alerts.json');
@@ -100,8 +127,14 @@ test('mobile layout remains inside the viewport', async ({ page }) => {
 test('missing board assets block flashing for that release', async ({ page }) => {
   await page.route('**/api/releases', route => route.fulfill({ json: [{ ...release, assets: release.assets.filter(asset => !asset.name.includes('esp8266')) }] }));
   await page.goto('/');
+  await page.locator('.board-help summary').click();
   await page.getByRole('radio', { name: /ESP8266 Wemos/ }).check();
-  await expect(page.getByRole('button', { name: 'Оновити й зберегти налаштування' })).toBeDisabled();
+  await expect(page.locator('.flash-primary')).toBeDisabled();
+  await expect(page.locator('.next')).toBeDisabled();
+  await expect(page.locator('.release-summary')).toContainText('ESP8266');
+  await page.route('**/api/releases', route => route.fulfill({ json: [release] }));
+  await page.getByRole('button', { name: 'Спробувати ще раз' }).click();
+  await expect(page.locator('.next')).toBeEnabled();
 });
 
 test('a fresh backup failure never falls back to an older browser backup or starts writing', async ({ page }) => {
@@ -136,15 +169,76 @@ test('a fresh backup failure never falls back to an older browser backup or star
   await page.goto('/');
   await page.locator('.reserve-settings summary').click();
   await page.locator('#install-fallback-url').fill('https://example.com/alerts.json');
-  await page.getByRole('button', { name: 'Підключити через USB' }).click();
+  await page.locator('.next').click();
+  await page.getByRole('button', {name: 'Підключити через USB'}).click();
   await expect(page.locator('#install-fallback-url')).toHaveValue('https://example.com/alerts.json');
+  await expect(page.locator('#flash-title')).toBeVisible();
+  await page.getByRole('button', {name: 'Назад'}).click();
+  await page.getByRole('button', {name: 'Назад'}).click();
   await page.locator('#install-fallback-url').fill('');
+  await page.locator('.next').click();
+  await page.locator('[aria-labelledby=usb-title] .primary').click();
   await expect(page.getByText('Плату підключено, налаштування прочитано. Можна оновлювати.', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Завантажити резервну копію налаштувань' })).toBeVisible();
+  await page.getByRole('radio', {name:/ESP32-C3/}).check();
   await page.evaluate(() => { (window as any).failConfig = true; });
   await page.getByRole('button', { name: 'Оновити й зберегти налаштування' }).click();
   await expect(page.locator('.flash-card [role=alert]')).toContainText('Запис не розпочато');
-  await expect(page.getByRole('radio', { name: /Оновлення зі збереженням/ })).toBeChecked();
+  await expect(page.locator('input[name=install-mode]').first()).toBeChecked();
   expect(assetRequests).toBe(0);
   expect(errors).toEqual([]);
+});
+test('one step at a time, with keyboard navigation and no diagnostics in the way', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('.release-summary')).toContainText(release.tag_name);
+  await expect(page.locator('[aria-current=step]')).toContainText('Карта');
+  expect(await page.locator('body').innerText()).not.toMatch(/MQTT|JSON|CP210x|CH340|API/);
+  await expect(page.locator('#usb-title')).toBeHidden();
+  await page.locator('.board-help summary').press('Enter');
+  await page.getByRole('radio', {name: /ESP8266 Wemos/}).check();
+  await page.getByRole('button', {name: 'Далі: підключення'}).press('Enter');
+  await expect(page.locator('#usb-title')).toBeFocused();
+  await expect(page.locator('[aria-current=step]')).toContainText('USB');
+  await expect(page.locator('#choose-title')).toBeHidden();
+  await expect(page.locator('.flash-primary')).toBeHidden();
+  await page.getByRole('button', {name: 'Назад'}).click();
+  await expect(page.locator('#choose-title')).toBeFocused();
+  await expect(page.getByRole('radio', {name: /ESP8266 Wemos/})).toBeChecked();
+});
+
+test('a disconnected board cannot be erased using previous consent', async ({ page }) => {
+  await page.route('**/api/releases', route => route.fulfill({ json: [{...release,tag_name:'v2.1.8'}] }));
+  await page.addInitScript(() => {
+    const port = {
+      readable: new ReadableStream({ start(controller) {
+        (window as any).unplug = () => controller.close();
+      } }),
+      writable: new WritableStream(),
+    };
+    Object.defineProperty(navigator, 'serial', {value:{requestPort:async () => port}});
+  });
+  await page.setViewportSize({width:320,height:740});
+  await page.goto('/');
+  await page.getByRole('radio', {name:/Перше встановлення/}).check();
+  await page.locator('.next').click();
+  await page.getByRole('button',{name:'Підключити через USB'}).click();
+  await page.getByRole('radio', {name:/ESP32-C3/}).check();
+  const consent = page.getByRole('checkbox',{name:/Розумію/});
+  await consent.check();
+  await expect(page.locator('.flash-primary')).toBeEnabled();
+  await page.evaluate(() => (window as any).unplug());
+  await expect(page.locator('.flash-primary')).toBeDisabled();
+  await expect(consent).not.toBeChecked();
+  await expect(page.locator('.flash-card [role=alert]')).toContainText('USB');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test('board identification explains the connectors without showing service details', async ({ page }) => {
+  await page.goto('/');
+  await page.locator('.board-help summary').click({timeout:2500});
+  await expect(page.locator('.board-help')).toContainText('USB-C');
+  await expect(page.locator('.board-help')).toContainText('micro-USB');
+  await page.getByRole('button', {name:'English'}).click();
+  await expect(page.locator('.board-help')).toContainText('model');
+  await expect(page.locator('.board-help')).not.toContainText('MQTT');
 });

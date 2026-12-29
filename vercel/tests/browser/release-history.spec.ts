@@ -6,6 +6,7 @@ test('shows current changes and historical notes in Ukrainian and English', asyn
     body: 'Release notes', assets: [], draft: false, prerelease: false,
   }] }));
   await page.goto('/');
+  await page.locator('.changes > summary').click();
   await expect(page.getByRole('heading', { name: 'Що нового у v2.1.6' })).toBeVisible();
   await expect(page.locator('.release-notes')).toContainText('Tryvoha.online');
   await page.locator('.release-history > summary').click();

@@ -4,7 +4,9 @@ import { useLanguage, LanguageSwitcher } from "./language-provider";
 import { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import type { Manifest } from "esp-web-tools/dist/const";
-import { writeFirmware } from "./installer";
+import { detectBoard, withVerifiedFirmware, writeFirmware, type BoardDetection, type BoardTargetId } from "./installer";
+import { GuideIcon } from "./guide-icon";
+import { LiveMap } from "./live-map";
 import { BoardIllustration } from "./board-illustration";
 import { ReleaseHistory } from "./release-history";
 import installerPackage from "../package.json";
@@ -23,6 +25,7 @@ type ReleaseAsset = {
   name: string;
   browser_download_url: string;
   size: number;
+  digest?: string | null;
 };
 
 type GithubRelease = {
@@ -67,7 +70,6 @@ type BoardAssets = {
   partitions?: ReleaseAsset | null;
   bootApp0?: ReleaseAsset | null;
 };
-type BoardTargetId = "esp32c3" | "esp8266";
 type BoardTarget = {
   id: BoardTargetId;
   label: string;
@@ -139,28 +141,37 @@ function normalizeAssetName(name: string) {
   return name.toLowerCase().replace(/[\s_]+/g, "-");
 }
 
-function findAsset(assets: ReleaseAsset[], boardTokens: string[], kindTokens: string[]) {
+function findAsset(assets: ReleaseAsset[], board: BoardTarget, kindTokens: string[]) {
   return (
     assets.find((asset) => {
-      const n = normalizeAssetName(asset.name);
-      return boardTokens.some((t) => n.includes(t)) && kindTokens.some((t) => n.includes(t));
+      const name = normalizeAssetName(asset.name);
+      if (!name.endsWith(".bin")) return false;
+      const stem = `-${name.slice(0, -4)}-`;
+      const matches = (token: string) => stem.includes(`-${token}-`);
+      const targets = BOARD_TARGETS.filter(target => target.assetTokens.some(matches));
+      return targets.length === 1 && targets[0].id === board.id && kindTokens.some(matches);
     }) ?? null
   );
 }
 
-function resolveBoardAssets(release: GithubRelease | null, board: BoardTarget): BoardAssets {
-  if (!release) {
+function resolveBoardAssets(release: GithubRelease | null, board?: BoardTarget): BoardAssets {
+  if (!release || !board) {
     return { firmware: null, littlefs: null, bootloader: null, partitions: null, bootApp0: null };
   }
 
   const assets = release.assets || [];
   return {
-    firmware: findAsset(assets, board.assetTokens, ["firmware"]),
-    littlefs: findAsset(assets, board.assetTokens, ["littlefs", "spiffs"]),
-    bootloader: findAsset(assets, board.assetTokens, ["bootloader"]),
-    partitions: findAsset(assets, board.assetTokens, ["partitions"]),
-    bootApp0: findAsset(assets, board.assetTokens, ["boot-app0", "boot_app0", "bootapp0"]),
+    firmware: findAsset(assets, board, ["firmware"]),
+    littlefs: findAsset(assets, board, ["littlefs", "spiffs"]),
+    bootloader: findAsset(assets, board, ["bootloader"]),
+    partitions: findAsset(assets, board, ["partitions"]),
+    bootApp0: findAsset(assets, board, ["boot-app0", "bootapp0"]),
   };
+}
+
+function hasBoardAssets(board: BoardTarget, assets: BoardAssets) {
+  return Boolean(assets.firmware && assets.littlefs &&
+    (!board.requiresEsp32BootAssets || (assets.bootloader && assets.partitions && assets.bootApp0)));
 }
 
 function formatBytes(size: number) {
@@ -447,7 +458,8 @@ function collectDiffPaths(expected: any, actual: any, path = ""): string[] {
 
 export default function Page() {
   const { t, locale } = useLanguage();
-  const [serialSupported, setSerialSupported] = useState(false);
+  const [serialSupported, setSerialSupported] = useState<boolean | null>(null);
+  const [portRemembered, setPortRemembered] = useState(false);
   const [portState, setPortState] = useState<PortState>("idle");
   const [status, setStatus] = useState("Плата ще не підключена");
 
@@ -474,11 +486,16 @@ export default function Page() {
   const [releases, setReleases] = useState<GithubRelease[]>([]);
   const [releasesLoading, setReleasesLoading] = useState(true);
   const [releasesError, setReleasesError] = useState("");
-  const [selectedBoardId, setSelectedBoardId] = useState<BoardTargetId>("esp32c3");
+  const [manualBoardId, setManualBoardId] = useState<BoardTargetId | null>(null);
+  const [detection, setDetection] = useState<BoardDetection | null>(null);
+  const [probing, setProbing] = useState(false);
   const [flashBusy, setFlashBusy] = useState(false);
   const [flashStatus, setFlashStatus] = useState("");
   const [flashProgress, setFlashProgress] = useState<number | null>(null);
   const [flashOutcome, setFlashOutcome] = useState<"idle" | "success" | "error">("idle");
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const wizardRef = useRef<HTMLDivElement>(null);
+  const previousStep = useRef(step);
   const [freshInstallConfirmed, setFreshInstallConfirmed] = useState(false);
   const [useAirPreset, setUseAirPreset] = useState(true);
   const [releasesAttempt, setReleasesAttempt] = useState(0);
@@ -627,14 +644,13 @@ export default function Page() {
 
   const selectedRelease = releases[0] ?? null;
 
-  const selectedBoard = useMemo(
-    () => BOARD_TARGETS.find((board) => board.id === selectedBoardId) ?? BOARD_TARGETS[0],
-    [selectedBoardId],
-  );
+  const selectedBoardId = detection === "unknown" || detection === null ? manualBoardId : detection;
+  const selectedBoard = BOARD_TARGETS.find((board) => board.id === selectedBoardId);
   const boardAssets = useMemo(() => resolveBoardAssets(selectedRelease, selectedBoard), [selectedRelease, selectedBoard]);
   const jsonExtensions = useMemo(() => [jsonLang()], []);
 
   const boardAssetList = useMemo(() => {
+    if (!selectedBoard) return selectedRelease?.assets.filter(asset => asset.name.endsWith(".bin")) ?? [];
     const list: ReleaseAsset[] = [];
     if (boardAssets.firmware) list.push(boardAssets.firmware);
     if (boardAssets.littlefs) list.push(boardAssets.littlefs);
@@ -642,7 +658,7 @@ export default function Page() {
     if (boardAssets.partitions) list.push(boardAssets.partitions);
     if (boardAssets.bootApp0) list.push(boardAssets.bootApp0);
     return list;
-  }, [boardAssets]);
+  }, [boardAssets, selectedBoard, selectedRelease]);
 
   const selectedReleaseUpdatedAt = useMemo(() => {
     if (!selectedRelease?.published_at) return "";
@@ -657,16 +673,12 @@ export default function Page() {
     }).format(dt);
   }, [selectedRelease, locale]);
 
-  const canFlash = useMemo(() => {
-    if (!selectedRelease) return false;
-    if (!boardAssets.firmware || !boardAssets.littlefs) return false;
-    if (!selectedBoard.requiresEsp32BootAssets) return true;
-    return Boolean(boardAssets.bootloader && boardAssets.partitions && boardAssets.bootApp0);
-  }, [selectedRelease, selectedBoard, boardAssets]);
+  const canFlash = Boolean(selectedBoard && hasBoardAssets(selectedBoard, boardAssets));
+  const releaseReady = selectedBoardId ? canFlash : BOARD_TARGETS.some(board => hasBoardAssets(board, resolveBoardAssets(selectedRelease, board)));
   const presetUnsupported = newDeviceMode && useAirPreset && Boolean(selectedRelease) && !supportsMultiState(selectedRelease?.tag_name ?? "");
 
   const manifest = useMemo<Manifest | null>(() => {
-    if (!canFlash || !selectedRelease || !boardAssets.firmware || !boardAssets.littlefs) return null;
+    if (!canFlash || !selectedBoard || !selectedRelease || !boardAssets.firmware || !boardAssets.littlefs) return null;
 
     const origin = typeof window !== "undefined" ? window.location.origin : "";
     const firmwarePath = `${origin}/api/release-asset?source=${encodeURIComponent(boardAssets.firmware.browser_download_url)}`;
@@ -896,7 +908,9 @@ export default function Page() {
         } catch {}
         if (readerRef.current === reader) {
           readerRef.current = null;
+          setFreshInstallConfirmed(false);
           setPortState("idle");
+          setStatus("USB відключено. Підключи плату, щоб продовжити.");
           clearPending("USB відключено. Перепідключи плату.");
         }
         await readableClosed;
@@ -928,6 +942,7 @@ export default function Page() {
     }
 
     rememberedPortRef.current = port;
+    setPortRemembered(true);
     portRef.current = port;
     setPortState("connected");
     if (!readerRef.current) await startReadLoop(port);
@@ -959,6 +974,10 @@ export default function Page() {
     setStatus("USB відключено. Підключи плату, щоб продовжити.");
     if (forget) {
       rememberedPortRef.current = null;
+      setDetection(null);
+      setManualBoardId(null);
+      setFreshInstallConfirmed(false);
+      setPortRemembered(false);
       setInfo(EMPTY_INFO);
       setDownloadedConfig(null);
     }
@@ -1375,28 +1394,52 @@ export default function Page() {
   }
 
   async function onConnectClick() {
+    if (pendingRef.current) return;
+    setProbing(true);
+    setDetection(null);
+    setFreshInstallConfirmed(false);
     setFlashOutcome("idle");
+    setFlashStatus("");
     try {
       await ensureConnected(true);
-      if (newDeviceMode) {
-        setStatus("USB підключено. Можна встановлювати AlarmMini.");
-        return;
+      const port = portRef.current;
+      if (!newDeviceMode) {
+        // Take a copy while the application is running, before the ROM reset.
+        // The update still requires another successful backup on the final click.
+        setStatus("Читаємо налаштування. Це може тривати до 20 секунд…");
+        await withBoardWait("Очікуємо відповідь плати…", async () => {
+          const infoObj = await sendAndWaitInternal("get:info", (j) => j?.event === "device_info", 4000, false);
+          updateInfoFromPayload(infoObj);
+          const cfgObj = await sendAndWaitInternal("get:config", (j) => j?.event === "config" && j?.config, 6000, false);
+          applyConfigToUi(cfgObj.config);
+          if (isSafeBackupConfig(cfgObj.config)) persistBackupConfig(cfgObj.config);
+        }, 20000);
       }
-      setStatus("Читаємо налаштування. Це може тривати до 20 секунд…");
-      await withBoardWait("Очікуємо відповідь плати…", async () => {
-        const infoObj = await sendAndWaitInternal("get:info", (j) => j?.event === "device_info", 4000, false);
-        updateInfoFromPayload(infoObj);
-        const cfgObj = await sendAndWaitInternal("get:config", (j) => j?.event === "config" && j?.config, 6000, false);
-        applyConfigToUi(cfgObj.config);
-        if (isSafeBackupConfig(cfgObj.config)) persistBackupConfig(cfgObj.config);
-      }, 20000);
-      setStatus("Плату підключено, налаштування прочитано. Можна оновлювати.");
+      let result: BoardDetection = "unknown";
+      if (typeof port.setSignals === "function") {
+        await disconnectPort();
+        result = await detectBoard(port);
+        // Reopen the same port only. Keep the reader active through review so
+        // unplugging invalidates consent, including on a blank board.
+        await withBoardWait("Очікуємо відповідь плати…", async () => {
+          await ensureConnected(false);
+          if (!newDeviceMode && result !== "unsupported") {
+            await sendAndWaitInternal("get:info", (j) => j?.event === "device_info", 4000, false);
+          }
+        }, 15000);
+      }
+      if (portRef.current !== port || !readerRef.current) throw new Error("USB");
+      setDetection(result);
+      setStatus(newDeviceMode || result === "unsupported" ? "" : "Плату підключено, налаштування прочитано. Можна оновлювати.");
+      setStep(3);
     } catch (error) {
       setPortState(isPortOpen(portRef.current) ? "connected" : "idle");
       const message = error instanceof Error ? error.message : String(error);
       setStatus(message.includes("No port selected") || (error as DOMException)?.name === "NotFoundError"
         ? "Порт не вибрано. Натисни «Підключити через USB» і вибери свою плату."
         : "Не вдалося прочитати плату. Закрий інші програми з COM-портом і повтори підключення. Для порожньої плати вибери «Перше встановлення».");
+    } finally {
+      setProbing(false);
     }
   }
 
@@ -1419,6 +1462,8 @@ export default function Page() {
     if (!serialSupported || !canFlash || !manifest) throw new Error("Спочатку вибери плату та доступну версію прошивки.");
     if (!restoreSettings && !freshInstallConfirmed) throw new Error("Підтвердь перше встановлення: поточні налаштування буде видалено.");
     if (!rememberedPortRef.current) throw new Error("Спочатку підключи плату через USB у кроці 2.");
+    const reviewedReader = readerRef.current;
+    const flashPort = rememberedPortRef.current;
     setFlashBusy(true);
     setIsFlashingFlow(true);
     setFlashOutcome("idle");
@@ -1439,6 +1484,7 @@ export default function Page() {
         await ensureConnected(false);
         const device = await sendAndWait("get:info", (j) => j?.event === "device_info", 6000);
         expectedHostname = String(device.hostname || "");
+        if (expectedHostname !== info.hostname) throw new Error("Підключено іншу плату.");
         backupFirmware = String(device.fw || "");
         const obj = await sendAndWait("get:config", (j) => j?.event === "config" && j?.config, 10000);
         backup = obj.config;
@@ -1458,20 +1504,26 @@ export default function Page() {
       await verifyFallbackEndpoint(String(backup.fu), String(backup.ft ?? ""), undefined, selectedRelease?.tag_name);
     }
     if (backup?.tz !== undefined && !supportsTimeZone(selectedRelease?.tag_name ?? "")) throw new Error("Для зміни часового поясу потрібна прошивка 2.1.5 або новіша.");
-    const flashPort = rememberedPortRef.current;
-    await disconnectPort();
     setPipelineStep("flash", "active");
-    setFlashStatus("Визначаємо плату й готуємо запис. Не відключай USB…");
+    setFlashStatus(english ? "Downloading and verifying firmware files…" : "Завантажуємо й перевіряємо файли прошивки…");
     try {
-      await writeFirmware(flashPort, manifest, window.location.href, !restoreSettings, (event) => {
-        if (event.state === "initializing") setFlashStatus("Підключаємося до завантажувача. За потреби затисни BOOT…");
-        if (event.state === "preparing") setFlashStatus("Завантажуємо файли прошивки…");
-        if (event.state === "erasing") setFlashStatus("Готуємо пам’ять для першого встановлення…");
-        if (event.state === "writing") {
-          setFlashProgress(event.details.percentage);
-          setFlashStatus(`Записуємо прошивку: ${event.details.percentage}%. Не відключай USB.`);
+      await withVerifiedFirmware(manifest, boardAssetList, window.location.origin, async verified => {
+        // Keep the reader open through the last download so unplugging revokes consent.
+        if (!reviewedReader || reviewedReader !== readerRef.current || flashPort !== rememberedPortRef.current) {
+          throw new Error("USB відключено. Перепідключи плату.");
         }
-      });
+        await disconnectPort();
+        setFlashStatus("Визначаємо плату й готуємо запис. Не відключай USB…");
+        await writeFirmware(flashPort, verified, window.location.href, !restoreSettings, (event) => {
+          if (event.state === "initializing") setFlashStatus("Підключаємося до завантажувача. За потреби затисни BOOT…");
+          if (event.state === "preparing") setFlashStatus(english ? "Preparing verified files…" : "Готуємо перевірені файли…");
+          if (event.state === "erasing") setFlashStatus("Готуємо пам’ять для першого встановлення…");
+          if (event.state === "writing") {
+            setFlashProgress(event.details.percentage);
+            setFlashStatus(`Записуємо прошивку: ${event.details.percentage}%. Не відключай USB.`);
+          }
+        });
+      }, undefined, english);
     } catch (error) {
       setPipelineStep("flash", "error");
       throw error;
@@ -1553,8 +1605,9 @@ export default function Page() {
   }
 
   async function onFlashClick(restoreSettings: boolean) {
-    if (flashBusyRef.current) return;
+    if (flashBusyRef.current || !readerRef.current || !detection || !canFlash || !connected || step !== 3) return;
     flashBusyRef.current = true;
+    setFreshInstallConfirmed(false);
     try {
       await runFlashFlow(restoreSettings);
     } catch (error) {
@@ -1573,61 +1626,244 @@ export default function Page() {
     setStatus(error instanceof Error ? error.message : "Не вдалося виконати дію. Спробуй ще раз.");
   }
 
-  const installerStep = flashBusy || portState === "connected" ? 3 : portState === "connecting" || waitActive ? 2 : 1;
+  const english = locale === "en";
+  const boardName = selectedBoard?.chipFamily;
+  const manualName = BOARD_TARGETS.find(board => board.id === manualBoardId)?.chipFamily;
+  const locked = probing || flashBusy || waitActive || portState === "connecting" || fallbackSaving;
+  const complete = flashOutcome === "success";
+  const connected = portState === "connected";
+  const needsRelease = !releasesLoading && !releaseReady;
+
+  const boardChoices = <fieldset className="choice-grid" disabled={locked}>
+    <legend className="sr-only">{t("Тип плати")}</legend>
+    {BOARD_TARGETS.map(board => <label key={board.id} className="choice-card">
+      <input type="radio" name="board" value={board.id} checked={manualBoardId === board.id} onChange={() => {
+        setFreshInstallConfirmed(false);
+        setManualBoardId(board.id);
+      }} />
+      <BoardIllustration compact={board.id === "esp8266"} />
+      <span translate="no"><strong>{board.chipFamily}</strong>
+        <small>{board.id === "esp32c3" ? "SuperMini" : "Wemos D1 mini"}</small>
+      </span>
+    </label>)}
+  </fieldset>;
+
+  useEffect(() => {
+    if (step !== 3 || !connected || !newDeviceMode) setFreshInstallConfirmed(false);
+    if (previousStep.current === step) return;
+    previousStep.current = step;
+    const wizard = wizardRef.current;
+    wizard?.querySelector<HTMLElement>("section:not([hidden]) > h2")?.focus({ preventScroll: true });
+    wizard?.scrollIntoView({ block: wizard.offsetHeight > window.innerHeight ? "start" : "nearest" });
+  }, [step, connected, newDeviceMode]);
+
+  function restart() {
+    // A different map must not inherit any drafts, device identity or consent.
+    void disconnectPort(true).then(() => window.location.reload());
+  }
 
   return (
     <main className="simple-shell" id="installer">
       <header className="topbar">
-        <div className="brand">
-          <img src="/icon.svg" alt="" width={48} height={48} className="brand-logo" />
-          <div><div className="title-row"><span className="brand-name">AlarmMini</span><span className="version-badge">{t("Інсталятор") + " "}{installerPackage.version}</span></div><p>{t("Карта повітряних тривог")}</p></div>
+        <div className="brand" translate="no">
+          <img src="/icon.svg" alt="" width={38} height={38} />AlarmMini
         </div>
-        <div className="topbar-actions"><LanguageSwitcher /><a className="help-link" href={TELEGRAM_GROUP_URL} target="_blank" rel="noreferrer">{t("Допомога у Telegram ↗")}</a></div>
+        <div className="topbar-actions">
+          <a href="/downloads/AlarmMini_User_Manual_UA_EN.pdf" target="_blank" rel="noreferrer">
+            <GuideIcon name="book" />{english ? "User guide" : "Інструкція"}
+          </a>
+          <a href={TELEGRAM_GROUP_URL} target="_blank" rel="noreferrer">
+            <GuideIcon name="help" />{english ? "Help" : "Допомога"}
+          </a>
+          <LanguageSwitcher />
+        </div>
       </header>
 
-      <section className="installer-intro">
-        <div><p className="eyebrow"><span className="eyebrow-dot" />{" " + t("ПРОШИВАННЯ ЧЕРЕЗ USB")}</p>
-        <h1>{t("Твоя карта.")}<br /><span>{t("Готова до оновлення.")}</span></h1>
-        <p className="intro-copy">{t("Встанови AlarmMini або онови прошивку прямо у браузері. Три прості кроки — з підказками на кожному.")}</p></div>
-        <div className="intro-note"><span className="preserve-icon" aria-hidden="true">✓</span><div><strong>{t("Твої налаштування під захистом")}</strong><p>{t("У режимі оновлення спочатку збережемо копію, а після запису відновимо й перевіримо її.")}</p><span>Wi-Fi <i>·</i> MQTT <i>·</i>{" " + t("Кольори") + " "}<i>·</i>{" " + t("Світлодіоди")}</span></div></div>
-      </section>
-
-      <nav aria-label={t("Кроки встановлення")}><ol className="journey">
-        <li className={installerStep === 1 ? "current" : "done"}><a href="#choose-title" aria-current={installerStep === 1 ? "step" : undefined}><b>1</b><span>{t("Вибери плату")}<small>{t("Модель і спосіб встановлення")}</small></span></a></li>
-        <li className={installerStep === 2 ? "current" : portState === "connected" ? "done" : ""}><a href="#usb-title" aria-current={installerStep === 2 ? "step" : undefined}><b>{portState === "connected" ? "✓" : "2"}</b><span>{t("Підключи USB")}<small>{t(portState === "connected" ? "Плату підключено" : "Кабель із передаванням даних")}</small></span></a></li>
-        <li className={flashOutcome === "success" ? "done" : installerStep === 3 ? "current" : ""}><a href="#flash-title" aria-current={installerStep === 3 && flashOutcome !== "success" ? "step" : undefined}><b>{flashOutcome === "success" ? "✓" : "3"}</b><span>{t(flashOutcome === "success" ? "Готово" : "Запусти запис")}<small>{t(flashBusy ? "Триває прошивання…" : "З перевіркою результату")}</small></span></a></li>
-      </ol></nav>
-
-      {!serialSupported ? <div className="notice warning" role="status"><strong>{t("Для прошивання відкрий сайт на комп’ютері в Chrome або Edge.")}</strong><p>{t("Цей браузер не надає доступу до USB-порту. На телефоні можна переглянути інструкцію, а прошити плату — з комп’ютера.")}</p></div> : null}
-
-      <div className="installer-layout">
-        <div className="installer-steps">
-          <section className="card step-card" aria-labelledby="choose-title">
-            <div className="step-heading"><span className="step-number">1</span><div><h2 id="choose-title">{t("Яка в тебе плата?")}</h2><p className="hint">{t("Подивись на напис на платі. ESP32-C3 та ESP8266 мають різні прошивки.")}</p></div></div>
-            <fieldset className="choice-grid" disabled={flashBusy || waitActive}><legend className="sr-only">{t("Тип плати")}</legend>
-              {BOARD_TARGETS.map((board) => <label key={board.id} className={`choice-card ${selectedBoardId === board.id ? "selected" : ""}`}>
-                <input type="radio" name="board" value={board.id} checked={selectedBoardId === board.id} onChange={() => {setSelectedBoardId(board.id);setFlashOutcome("idle");}} />
-                <BoardIllustration compact={board.id === "esp8266"} />
-                <span className="board-copy"><strong>{board.id === "esp32c3" ? "ESP32-C3" : "ESP8266"}</strong><small>{t(board.id === "esp32c3" ? "SuperMini · зазвичай USB-C" : "Wemos D1 mini · зазвичай micro-USB")}</small><span className="board-selection" aria-hidden="true">{t(selectedBoardId === board.id ? "Обрано ✓" : "Вибрати плату")}</span></span>
-              </label>)}
+      <div className="studio">
+        <div className="product">
+          <h1>{english ? "Set up your map" : "Налаштуй свою карту"}</h1>
+          <p>{english ? "Install or update AlarmMini in your browser. All you need is a computer and a USB data cable." : "Встанови або онови AlarmMini у браузері. Підготуй комп’ютер і USB-кабель для передавання даних."}</p>
+          <LiveMap />
+        </div>
+        <div className="wizard" ref={wizardRef}>
+          <ol className="journey" aria-label={t("Кроки встановлення")}>
+            {[english ? "Map" : "Карта", "USB", complete ? t("Готово") : english ? "Install" : "Запис"].map((label, index) => {
+              const done = complete || index + 1 < step;
+              return <li key={index} className={done ? "done" : ""} aria-current={!done && index + 1 === step ? "step" : undefined}>
+                <b aria-hidden="true">{done ? "✓" : index + 1}</b>{label}
+              </li>;
+            })}
+          </ol>
+          {serialSupported === false ? <div className="notice warning" role="status">
+            <strong>{t("Для прошивання відкрий сайт на комп’ютері в Chrome або Edge.")}</strong>
+            <a href="/downloads/AlarmMini_User_Manual_UA_EN.pdf" target="_blank" rel="noreferrer">{t("Посібник UA + EN · PDF")}</a>
+          </div> : null}
+          <section hidden={step !== 1} aria-labelledby="choose-title">
+            <h2 id="choose-title" tabIndex={-1}>{t("Що потрібно зробити?")}</h2>
+            <p>{english ? "We’ll detect your board automatically when you connect it via USB." : "Модель плати визначимо автоматично після підключення через USB."}</p>
+            <fieldset className="install-options" disabled={locked}>
+              <legend className="sr-only">{t("Режим")}</legend>
+              <label className="mode-option">
+                <input type="radio" name="install-mode" checked={!newDeviceMode} onChange={() => setNewDeviceMode(false)} />
+                <span><strong>{english ? "Update my map" : "Оновити карту"}</strong>
+                  <small>{english ? "Keep Wi-Fi, colors and other settings." : "Зберегти Wi-Fi, кольори та інші налаштування."}</small></span>
+              </label>
+              <label className="mode-option">
+                <input type="radio" name="install-mode" checked={newDeviceMode} onChange={() => setNewDeviceMode(true)} />
+                <span><strong>{t("Перше встановлення")}</strong>
+                  <small>{english ? "For a blank board. Erases existing settings." : "Для нової плати. Видаляє наявні налаштування."}</small></span>
+              </label>
             </fieldset>
-            <fieldset className="install-options" disabled={flashBusy || waitActive}><legend>{t("Що потрібно зробити?")}</legend>
-              <label className={`mode-option ${!newDeviceMode ? "selected" : ""}`}><input type="radio" name="install-mode" checked={!newDeviceMode} onChange={() => {setNewDeviceMode(false);setFreshInstallConfirmed(false);setFlashOutcome("idle");}} /><span><strong>{t("Оновлення зі збереженням налаштувань")}</strong><small>{t("Для карти, на якій уже працює AlarmMini. Рекомендовано.")}</small></span></label>
-              <label className={`mode-option ${newDeviceMode ? "selected" : ""}`}><input type="radio" name="install-mode" checked={newDeviceMode} onChange={() => {setNewDeviceMode(true);setFreshInstallConfirmed(false);setFlashOutcome("idle");}} /><span><strong>{t("Перше встановлення")}</strong><small>{t("Для порожньої плати. Наявні налаштування буде видалено.")}</small></span></label>
-            </fieldset>
-            {newDeviceMode ? <label className="erase-confirm"><input type="checkbox" checked={freshInstallConfirmed} disabled={flashBusy} onChange={(e) => setFreshInstallConfirmed(e.target.checked)} /><span>{t("Розумію: наявні налаштування цієї плати буде видалено.")}</span></label> : null}
-            {newDeviceMode ? <div className="new-device-preset">
-              <label className="preset-toggle"><input type="checkbox" checked={useAirPreset} disabled={flashBusy || waitActive} onChange={(event) => setUseAirPreset(event.target.checked)} /><span><strong>{t("Початкові налаштування AlarmMini · 6 станів")}</strong><small>{t("Записати готові налаштування після прошивки. Потрібна версія 2.1.0 або новіша.")}</small></span></label>
-              <ul className="preset-colors" aria-label={t("Кольори шести станів")}>{AIR_STATE_LABELS.map((label, state) => <li key={state}><span className="preset-swatch" style={{ backgroundColor: `rgb(${AIR_STATE_COLORS[state].slice(0, 3).join(",")})` }} aria-hidden="true" /><span>{state} · {t(label)}</span></li>)}</ul>
-              <p>{t("Денні й нічні кольори, нічний режим 22:00–07:00, стандартна прив’язка 27 LED, ефекти та топік") + " "}<code>ukraine/alarm/map/full_v2</code>.</p>
-              <p className="hint">{t("MQTT, пароль, резервний URL і токен авторизації вже заповнені. Після встановлення налаштуй свій Wi-Fi. Прив’язку LED можна змінити в калібруванні.")}</p>
-              <a className="text-button" href="/profiles/ukrainealarm-air-6-states.json" download>{t("Завантажити шаблон JSON")}</a>
-              {presetUnsupported ? <p className="notice warning" role="alert">{t("Вибери прошивку 2.1.0 або новішу для шести станів, або вимкни шаблон.")}</p> : null}
-            </div> : null}
-            {newDeviceMode ? <div className="install-time-zone">
-              <TimeZoneField id="install-time-zone" value={installTimeZone} onChange={setInstallTimeZone} disabled={flashBusy || waitActive || !supportsTimeZone(selectedRelease?.tag_name ?? "")} />
-              {!supportsTimeZone(selectedRelease?.tag_name ?? "") ? <p className="hint">{t("Для зміни часового поясу потрібна прошивка 2.1.5 або новіша.")}</p> : null}
-            </div> : null}
+            <details className="board-help">
+              <summary>{english ? "Select a board manually" : "Вибрати плату вручну"}{manualName && `: ${manualName}`}</summary>
+              <p>{english ? "Check the model printed on the board. SuperMini usually has USB-C and Wemos D1 mini has micro-USB, but the connector alone doesn’t identify the chip. We’ll still check it via USB." : "Звір напис на платі. SuperMini зазвичай має USB-C, а Wemos D1 mini — micro-USB, але за самим роз’ємом чип не визначити. Ми все одно перевіримо його через USB."}</p>
+              {step === 1 && boardChoices}
+              {manualName && <button className="text-button" disabled={locked} onClick={() => setManualBoardId(null)}>{english ? "Use automatic detection" : "Повернути автовизначення"}</button>}
+            </details>
+            {newDeviceMode && <details className="setup-options" open={presetUnsupported || undefined}>
+              <summary>{english ? "Colors and time zone" : "Кольори й часовий пояс"}</summary>
+              <div className="new-device-preset">
+                <label className="preset-toggle"><input type="checkbox" checked={useAirPreset} disabled={flashBusy || waitActive} onChange={(event) => setUseAirPreset(event.target.checked)} /><span><strong>{t("Початкові налаштування AlarmMini · 6 станів")}</strong><small>{t("Записати готові налаштування після прошивки. Потрібна версія 2.1.0 або новіша.")}</small></span></label>
+                <ul className="preset-colors" aria-label={t("Кольори шести станів")}>{AIR_STATE_LABELS.map((label, state) => <li key={state}><span className="preset-swatch" style={{ backgroundColor: `rgb(${AIR_STATE_COLORS[state].slice(0, 3).join(",")})` }} aria-hidden="true" /><span>{state} · {t(label)}</span></li>)}</ul>
+
+                <a className="text-button" href="/profiles/ukrainealarm-air-6-states.json" download>{t("Завантажити шаблон JSON")}</a>
+                {presetUnsupported ? <p className="notice warning" role="alert">{t("Вибери прошивку 2.1.0 або новішу для шести станів, або вимкни шаблон.")}</p> : null}
+              </div>
+              <div className="install-time-zone">
+                <TimeZoneField id="install-time-zone" value={installTimeZone} onChange={setInstallTimeZone} disabled={flashBusy || waitActive || !supportsTimeZone(selectedRelease?.tag_name ?? "")} />
+                {!supportsTimeZone(selectedRelease?.tag_name ?? "") ? <p className="hint">{t("Для зміни часового поясу потрібна прошивка 2.1.5 або новіша.")}</p> : null}
+              </div>
+            </details>}
+            <div className="release-summary" aria-live="polite">
+              {releasesLoading ? t("Завантажуємо актуальну версію…") : needsRelease ? <>
+                <span>{releasesError || !selectedRelease || !boardName
+                  ? (english ? "Firmware is unavailable. Check your connection and retry." : "Не вдалося отримати прошивку. Перевір інтернет і спробуй знову.")
+                  : (english ? `Some files for ${boardName} are missing. Try again later.` : `Бракує файлів для ${boardName}. Спробуй ще раз пізніше.`)}</span>
+                <button className="btn" onClick={() => setReleasesAttempt(v => v + 1)}>{t("Спробувати ще раз")}</button>
+              </> : <><GuideIcon name="download" />{t("Прошивка")} {selectedRelease?.tag_name}</>}
+            </div>
+            <button className="btn primary next" disabled={locked || !releaseReady || releasesLoading || presetUnsupported} onClick={() => setStep(2)}>
+              {english ? "Next: connect" : "Далі: підключення"}<GuideIcon name="forward" />
+            </button>
+          </section>
+
+          <section hidden={step !== 2} aria-labelledby="usb-title">
+            <h2 id="usb-title" tabIndex={-1}>{t("Підключи плату через USB")}</h2>
+            <p>{t(newDeviceMode ? "Перше встановлення" : "Оновлення")} · {manualName || (english ? "Automatic detection" : "Автовизначення плати")}</p>
+            <div className="cable" aria-hidden="true">{manualName && <BoardIllustration compact={manualBoardId === "esp8266"} />}<GuideIcon name="cable" /></div>
+            <ol className="usb-tips">
+              <li>{english ? "Connect the map directly to your computer with a USB data cable." : "З’єднай карту з комп’ютером USB-кабелем для передавання даних."}</li>
+              <li>{english ? "Press the button below. Choose the board in the browser window and click Connect." : "Натисни кнопку нижче. У вікні браузера вибери плату й натисни «Підключити»."}</li>
+            </ol>
+            <p>{english ? "The board may restart during detection. Nothing will be written or erased." : "Під час перевірки плата може перезапуститися. Нічого не запишемо й не видалимо."}</p>
+            <details className="port-tip"><summary>{english ? "Which device do I pick?" : "Як знайти плату у списку?"}</summary>
+              <p>{t("У вікні браузера вибери USB Serial, USB JTAG/serial, CP210x або CH340 — назва залежить від плати — і натисни «Підключити».")}</p>
+              <p>{t("Спробуй інший USB-кабель та порт комп’ютера. Якщо використовується CH340 або CP210x, може знадобитися драйвер від виробника плати.")}</p>
+            </details>
+            {waitActive || probing ? <progress aria-label={t("Очікування відповіді плати")} /> : null}
+            <div className="step-actions">
+              <button className="btn" disabled={locked} onClick={() => setStep(1)}>{english ? "Back" : "Назад"}</button>
+              <button className="btn primary" disabled={!serialSupported || locked} onClick={() => void onConnectClick()}>
+                {t(locked ? "Підключаємо…" : connected ? "Перевірити підключення" : "Підключити через USB")}
+              </button>
+            </div>
+          </section>
+
+          <section className="flash-card" hidden={step !== 3} aria-labelledby="flash-title">
+            <h2 id="flash-title" tabIndex={-1}>{complete ? t("Готово") : flashBusy ? t("Триває прошивання…") : english ? "Review your choices" : "Перевір свій вибір"}</h2>
+            {!complete && !flashBusy && <>
+              <dl className="review">
+                <div><dt>{t("Плата")}</dt><dd>{boardName ?? "—"}</dd></div>
+                <div><dt>{t("Прошивка")}</dt><dd>{selectedRelease?.tag_name}</dd></div>
+                <div><dt>{t("Режим")}</dt><dd>{t(newDeviceMode ? "Перше встановлення" : "Оновлення")}</dd></div>
+              </dl>
+              {detection === "unsupported" ? <div className="notice warning" role="alert">
+                {english ? "This chip isn’t supported. Go back and select an ESP32-C3 or ESP8266 device." : "Цей чип не підтримується. Повернися назад і підключи плату ESP32-C3 або ESP8266."}
+              </div> : detection === "unknown" ? <>
+                <p>{english ? "Couldn’t identify the chip. Select the model printed on the board manually or go back to retry. If the chip doesn’t match, nothing will be written or erased." : "Не вдалося визначити чип. Вибери модель за написом на платі вручну або повернися й повтори перевірку. Якщо чип не збігається, нічого не запишемо й не видалимо."}</p>
+                {step === 3 && boardChoices}
+              </> : boardName && <p>{manualName && manualName !== boardName
+                ? (english ? `USB detected ${boardName}. We automatically selected its firmware instead of ${manualName}.` : `Через USB визначено ${boardName}. Автоматично вибрали прошивку для ${boardName} замість ${manualName}.`)
+                : (english ? "We detected the chip via USB and selected the firmware automatically." : "Чип визначено через USB. Прошивку вибрано автоматично.")}</p>}
+              {newDeviceMode ? detection !== "unsupported" && <label className="erase-confirm">
+                <input type="checkbox" checked={freshInstallConfirmed} disabled={locked || !connected || !canFlash || releasesLoading || presetUnsupported} onChange={(e) => setFreshInstallConfirmed(e.target.checked)} />
+                <span>{t("Розумію: наявні налаштування цієї плати буде видалено.")}</span>
+              </label> : <p>{english ? "We’ll back up your settings before writing. If the backup fails, the update won’t start." : "Спершу збережемо копію налаштувань. Якщо це не вдасться, оновлення не почнеться."}</p>}
+            </>}
+            {!complete && <p>{t("Залиш цю вкладку відкритою та не відключай USB до повідомлення про завершення.")}</p>}
+            {flashBusy || flashOutcome === "error" ? <>
+              <ol className="pipeline-grid" aria-label={t("Стан прошивання")}>{PIPELINE_STEPS.filter((step) => pipelineState[step.id] !== "skipped").map((step) => <li key={step.id} className={`pipeline-step ${pipelineState[step.id]}`} aria-current={pipelineState[step.id] === "active" || undefined}><span aria-hidden="true">{pipelineState[step.id] === "done" ? "✓ " : pipelineState[step.id] === "error" ? "! " : ""}</span>{t(step.id === "restoreConfig" && newDeviceMode ? "Запис шаблону" : step.label)}<span className="sr-only">: {pipelineState[step.id]}</span></li>)}</ol>
+              {flashProgress !== null ? <progress value={flashProgress} max={100} aria-label={t("Запис прошивки")} /> : flashBusy ? <progress aria-label={t("Підготовка або відновлення налаштувань")} /> : null}
+            </> : null}
+            {flashStatus ? <div className={`notice ${flashOutcome === "error" ? "warning" : flashOutcome === "success" ? "success" : ""}`} role={flashOutcome === "error" ? "alert" : "status"} aria-live="polite">{complete && newDeviceMode ? (english ? "AlarmMini is installed. Connect your map to Wi-Fi." : "AlarmMini встановлено. Підключи карту до Wi-Fi.") : t(flashStatus)}</div> : null}
+            {!complete && !flashBusy && needsRelease && boardName && <div className="notice warning" role="alert">
+              {english ? `Some firmware files for ${boardName} are missing.` : `Бракує файлів прошивки для ${boardName}.`}
+              <button className="text-button" disabled={locked} onClick={() => { setFreshInstallConfirmed(false); setReleasesAttempt(v => v + 1); }}>{t("Спробувати ще раз")}</button>
+            </div>}
+            {!complete && !flashBusy && <div className="step-actions">
+              <button className="btn" disabled={locked} onClick={() => { setDetection(null); setStep(2); }}>{english ? "Back" : "Назад"}</button>
+              <button className="btn primary flash-primary" disabled={step !== 3 || !serialSupported || !detection || !canFlash || releasesLoading || presetUnsupported || locked || !connected || (newDeviceMode && !freshInstallConfirmed)} onClick={() => void onFlashClick(!newDeviceMode)}>
+                {t(newDeviceMode ? "Встановити AlarmMini" : "Оновити й зберегти налаштування")}
+              </button>
+            </div>}
+            {!complete && !flashBusy && !connected && <div className="notice warning" role="alert">
+              {english ? "USB disconnected. Go back and reconnect your map." : "USB відключено. Повернися назад і підключи карту знову."}
+            </div>}
+            {complete && <div className="completion">
+              {ipWebUrl && !isApModeIp && <a className="btn primary" href={ipWebUrl} target="_blank" rel="noreferrer">{t("Відкрити свою карту ↗")}</a>}
+              <details open={newDeviceMode}>
+                <summary>{english ? "Set up Wi-Fi" : "Налаштувати Wi-Fi"}</summary>
+                <p>{t("Якщо Wi-Fi вже був налаштований, карта спробує підключитися автоматично. Якщо роутер недоступний, з’явиться мережа")} <strong>{info.apSsid}</strong>.</p>
+                <p>{t("Підключись телефоном до цієї мережі та відкрий")} <strong>192.168.4.1</strong>{t(". Або введи домашній Wi-Fi тут, поки USB підключено.")}</p>
+                <form onSubmit={(event) => {event.preventDefault();void cmdSetWifi().catch(showActionError);}}>
+                  <label>{t("Назва домашньої Wi-Fi мережі")}<input name="wifi-ssid" value={wifiSsid} onChange={(event) => setWifiSsid(event.target.value)} autoComplete="off" spellCheck={false} required /></label>
+                  <label>{t("Пароль Wi-Fi")}<input name="wifi-password" type="password" autoComplete="new-password" value={wifiPassword} onChange={(event) => setWifiPassword(event.target.value)} /></label>
+                  <button className="btn" disabled={!connected || locked}>{t("Зберегти Wi-Fi на платі")}</button>
+                </form>
+                <div role="status">{t(status)}</div>
+              </details>
+              <button className="btn" disabled={locked} onClick={restart}>{english ? "Set up another map" : "Налаштувати іншу карту"}</button>
+            </div>}
+          </section>
+          {step !== 1 && !flashBusy && !complete && (step === 2 || flashOutcome !== "error") && <div className="connection-status" role="status">
+            {probing ? (english ? "Checking your board over USB…" : "Перевіряємо плату через USB…") : connected || step === 2 ? t(status) : null}
+          </div>}
+          {step === 2 && (connected || portRemembered) && <button className="text-button" disabled={locked} onClick={() => void disconnectPort(true)}>{t("Вибрати інший пристрій")}</button>}
+          {step !== 3 && flashOutcome === "error" && flashStatus && <p role="status">{t(flashStatus)}</p>}
+          {backupAvailable ? <div className="backup-actions"><button className="text-button" disabled={flashBusy && pipelineState.backup !== "done"} onClick={() => {try {downloadBackupConfigFile();} catch(error) {showActionError(error);}}}>{t("Завантажити резервну копію налаштувань")}</button><small>{t("Файл містить паролі. Зберігай його у себе.")}</small>{flashOutcome === "error" ? <button className="btn" disabled={flashBusy} onClick={() => void runRecoveryWizard().catch(showActionError)}>{t("Відновити налаштування з копії")}</button> : null}</div> : null}
+        </div>
+      </div>
+
+      <div className="resources">
+        <details className="installer-help"><summary><GuideIcon name="help" />{t("Потрібна підказка?")}</summary>
+          <div className="help-content">
+            <details><summary>{t("Плата не з’являється у списку")}</summary><p>{t("Спробуй інший USB-кабель та порт комп’ютера. Якщо використовується CH340 або CP210x, може знадобитися драйвер від виробника плати.")}</p></details>
+            <details><summary>{t("Не починається запис")}</summary><p>{t("Закрий інші програми з COM-портом. На ESP32-C3 затисни BOOT, коротко натисни RESET, відпусти BOOT і повтори запис. Якщо порт змінився, вибери пристрій знову.")}</p></details>
+            <details><summary>{t("Оновлення перервалося")}</summary><p>{t("Не перемикайся на перше встановлення. Перепідключи плату, повтори оновлення або віднови налаштування з резервної копії.")}</p></details>
+            <details><summary>{t("Карта ще не підключилася до Wi-Fi")}</summary><p>{t("Дочекайся запуску роутера. Для зміни мережі підключись до точки AlarmMap-Setup та відкрий 192.168.4.1. Потрібна мережа 2,4 ГГц.")}</p></details>
+            <a className="community-link" href={TELEGRAM_GROUP_URL} target="_blank" rel="noreferrer">{t("Допомога у спільноті") + " "}<span aria-hidden="true">↗</span></a>
+          </div>
+        </details>
+        {selectedRelease && <details className="changes"><summary><GuideIcon name="download" />{english ? "What’s new" : "Що нового"} {selectedRelease.tag_name}</summary>
+          <div className="help-content">
+            <p className="hint">{selectedReleaseUpdatedAt}</p>
+            <ReleaseHistory version={selectedRelease.tag_name} body={selectedRelease.body} />
+          </div>
+        </details>}
+        <details className="reserve-settings"><summary><GuideIcon name="signal" />{t("Резервний канал даних")}</summary>
+          <div className="help-content">
+              {step !== 1 && <p>{english ? "Return to the first step to change this address." : "Щоб змінити адресу, повернися до першого кроку."}</p>}
+              <FallbackUrlField id="install-fallback-url" value={installFallbackUrl} onChange={setInstallFallbackUrl} firmwareVersion={selectedRelease?.tag_name} disabled={locked || step !== 1} />
+              <p className="hint">{t("Від v2.1.7: MQTT → Tryvoha → власний URL. Власне джерело опитується кожні 30 секунд, коли перші два недоступні; відповідь — JSON-масив із 25 кодів 0–255 у порядку MQTT.")}</p>
+              <p className="hint">{t("Порожнє поле збереже наявну адресу під час оновлення. Потрібна прошивка 2.0.7 або новіша.")}</p>
+              <a className="hint" href={`${GITHUB_REPO_URL}/blob/main/documentation/http-fallback.md`} target="_blank" rel="noreferrer">{t("Порядок областей і приклад відповіді ↗")}</a>
+          </div>
+        </details>
+      <details className="advanced-settings" inert={probing} open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
+        <summary><GuideIcon name="settings" />{english ? "Advanced settings" : "Додаткові налаштування"}</summary>
+        {advancedOpen ? <div className="advanced-content">
+          <div role="status">{t(status)} {waitActive && t(waitLabel)}</div>
+          {step === 1 && !connected && <button className="btn" disabled={!serialSupported || locked} onClick={() => setStep(2)}>{t("Підключити через USB")}</button>}
             <div className="mqtt-topics">
               <strong>{t("MQTT: два топіки для різних прошивок")}</strong>
               <p><code>ukraine/alarm/map/full</code>{" " + t("— старий топік: 0 — відбій, 1 — тривога. Залишається для плат зі старою прошивкою.")}</p>
@@ -1635,50 +1871,7 @@ export default function Page() {
               <p className="hint">{t("При оновленні зберігається твій поточний топік. Для нових станів після оновлення вибери full_v2 у налаштуваннях MQTT. Звук у новій прошивці прибрано.")}</p>
               <p className="hint">{t("У прошивці від 2.1.3 колір будь-якого стану пульсує 30 секунд після зміни. Уночі враховуються налаштування пульсації та яскравості.")}</p>
             </div>
-            <details className="reserve-settings"><summary>{t("Резервний канал даних") + " "}<span>{t("Необов’язково")}</span></summary>
-              <FallbackUrlField id="install-fallback-url" value={installFallbackUrl} onChange={setInstallFallbackUrl} firmwareVersion={selectedRelease?.tag_name} disabled={flashBusy || waitActive || fallbackSaving} />
-              <p className="hint">{t("Від v2.1.7: MQTT → Tryvoha → власний URL. Власне джерело опитується кожні 30 секунд, коли перші два недоступні; відповідь — JSON-масив із 25 кодів 0–255 у порядку MQTT.")}</p>
-              <p className="hint">{t("Порожнє поле збереже наявну адресу під час оновлення. Потрібна прошивка 2.0.7 або новіша.")}</p>
-              <a className="hint" href={`${GITHUB_REPO_URL}/blob/main/documentation/http-fallback.md`} target="_blank" rel="noreferrer">{t("Порядок областей і приклад відповіді ↗")}</a>
-            </details>
-            <div className="release-summary" aria-live="polite">
-              {releasesLoading ? <span>{t("Завантажуємо актуальну версію…")}</span> : releasesError ? <><span>{t(releasesError)}</span><button className="btn" onClick={() => setReleasesAttempt((v) => v + 1)}>{t("Спробувати ще раз")}</button></> : !selectedRelease ? <span>{t("Опублікованих версій поки немає.")}</span> : <><span>{t("Версія") + " "}<strong>{selectedRelease.tag_name}</strong>{" " + t("· актуальна")}</span><small>{selectedReleaseUpdatedAt}</small></>}
-            </div>
-            <p className="hint">{t("Підтримується лише актуальна версія. Старі прошивки більше не доступні для встановлення; налаштування з них можна перенести під час оновлення.")}</p>
-            {selectedRelease ? <ReleaseHistory version={selectedRelease.tag_name} body={selectedRelease.body} /> : null}
-          </section>
-
-          <section className="card step-card" aria-labelledby="usb-title">
-            <div className="step-heading"><span className="step-number">2</span><div><h2 id="usb-title">{t("Підключи плату через USB")}</h2><p className="hint">{t("Потрібен кабель із передаванням даних. Закрий Serial Monitor, Arduino IDE та інші програми, які використовують порт.")}</p></div></div>
-            <div className="row gap"><button className="btn primary" disabled={!serialSupported || portState === "connecting" || flashBusy || waitActive} onClick={() => void onConnectClick()}>{t(portState === "connecting" || waitActive ? "Підключаємо…" : portState === "connected" ? "Перевірити підключення" : "Підключити через USB")}</button>{portState === "connected" ? <button className="btn" disabled={flashBusy || waitActive} onClick={() => void disconnectPort(true)}>{t("Вибрати інший пристрій")}</button> : null}</div>
-            <p className="hint">{t("У вікні браузера вибери USB Serial, USB JTAG/serial, CP210x або CH340 — назва залежить від плати — і натисни «Підключити».")}</p>
-            <div className="connection-status" role="status" aria-live="polite"><span className={`connection-dot ${portState === "connected" ? "connected" : ""}`} aria-hidden="true" />{t(status)}</div>
-            {waitActive ? <div className="wait-mini"><span>{t(waitLabel)}</span><progress aria-label={t("Очікування відповіді плати")} /></div> : null}
-          </section>
-
-          <section className="card step-card flash-card" aria-labelledby="flash-title" aria-busy={flashBusy}>
-            <div className="step-heading"><span className="step-number">3</span><div><h2 id="flash-title">{t(newDeviceMode ? "Встанови AlarmMini" : "Онови прошивку")}</h2><p className="hint">{t(newDeviceMode ? "Після встановлення підключиш карту до домашнього Wi-Fi." : "Wi-Fi, MQTT, кольори та відповідність світлодіодів збережуться. Якщо прочитати налаштування не вдасться, запис не почнеться.")}</p></div></div>
-            <button className="btn primary flash-primary" disabled={!serialSupported || !canFlash || presetUnsupported || flashBusy || fallbackSaving || waitActive || portState !== "connected" || (newDeviceMode && !freshInstallConfirmed)} onClick={() => void onFlashClick(!newDeviceMode)}>{t(flashBusy ? "Триває прошивання…" : newDeviceMode ? "Встановити AlarmMini" : "Оновити й зберегти налаштування")}</button>
-            <p className="hint">{t(portState !== "connected" ? "Спочатку підключи плату в кроці 2." : !canFlash ? "Для обраної плати немає повного набору файлів. Вибери іншу версію." : presetUnsupported ? "Для шаблону шести станів потрібна прошивка 2.1.0 або новіша.": newDeviceMode && !freshInstallConfirmed ? "Підтвердь скидання налаштувань у кроці 1." : "Залиш цю вкладку відкритою та не відключай USB до повідомлення про завершення.")}</p>
-            {flashBusy || flashOutcome !== "idle" ? <>
-              <ol className="pipeline-grid" aria-label={t("Стан прошивання")}>{PIPELINE_STEPS.filter((step) => pipelineState[step.id] !== "skipped").map((step) => <li key={step.id} className={`pipeline-step ${pipelineState[step.id]}`} aria-current={pipelineState[step.id] === "active" ? "step" : undefined}><span aria-hidden="true">{pipelineState[step.id] === "done" ? "✓ " : pipelineState[step.id] === "error" ? "! " : ""}</span>{t(step.id === "restoreConfig" && newDeviceMode ? "Запис шаблону" : step.label)}<span className="sr-only">: {pipelineState[step.id]}</span></li>)}</ol>
-              {flashProgress !== null ? <progress value={flashProgress} max={100} aria-label={t("Запис прошивки")} /> : flashBusy ? <progress aria-label={t("Підготовка або відновлення налаштувань")} /> : null}
-            </> : null}
-            {flashStatus ? <div className={`notice ${flashOutcome === "error" ? "warning" : flashOutcome === "success" ? "success" : ""}`} role={flashOutcome === "error" ? "alert" : "status"} aria-live="polite">{t(flashStatus)}</div> : null}
-            {backupAvailable ? <div className="backup-actions"><button className="text-button" disabled={flashBusy && pipelineState.backup !== "done"} onClick={() => {try {downloadBackupConfigFile();} catch(error) {showActionError(error);}}}>{t("Завантажити резервну копію налаштувань")}</button><small>{t("Файл містить паролі. Зберігай його у себе.")}</small>{flashOutcome === "error" ? <button className="btn" disabled={flashBusy} onClick={() => void runRecoveryWizard().catch(showActionError)}>{t("Відновити налаштування з копії")}</button> : null}</div> : null}
-          </section>
-
-          {flashOutcome === "success" ? <section className="card step-card completion" aria-labelledby="done-title"><h2 id="done-title">{t("Готово. Підключи карту до мережі")}</h2>{newDeviceMode && useAirPreset ? <p>{t("Початкові налаштування вже на платі, включно з MQTT і резервним API. Залишилося підключити свій Wi-Fi.")}</p> : null}<p>{t("Якщо Wi-Fi вже був налаштований, карта спробує підключитися автоматично. Якщо роутер недоступний, з’явиться мережа") + " "}<strong>{info.apSsid}</strong>.</p><p>{t("Підключись телефоном до цієї мережі та відкрий") + " "}<strong>192.168.4.1</strong>{t(". Або введи домашній Wi-Fi тут, поки USB підключено.")}</p><form onSubmit={(event) => {event.preventDefault();void cmdSetWifi().catch(showActionError);}}><label>{t("Назва домашньої Wi-Fi мережі")}<input name="wifi-ssid" value={wifiSsid} onChange={(event) => setWifiSsid(event.target.value)} autoComplete="off" spellCheck={false} required /></label><label>{t("Пароль Wi-Fi")}<input name="wifi-password" type="password" autoComplete="new-password" value={wifiPassword} onChange={(event) => setWifiPassword(event.target.value)} /></label><button className="btn" disabled={portState !== "connected" || flashBusy}>{t("Зберегти Wi-Fi на платі")}</button></form>{ipWebUrl && !isApModeIp ? <a className="btn primary" href={ipWebUrl} target="_blank" rel="noreferrer">{t("Відкрити свою карту ↗")}</a> : null}</section> : null}
-        </div>
-
-        <aside className="installer-sidebar" aria-labelledby="help-title">
-          <section className="card install-summary" aria-labelledby="summary-title"><span className="eyebrow">{t("ТВІЙ ВИБІР")}</span><h2 id="summary-title">{t("Усе готове до старту?")}</h2><dl><div><dt>{t("Плата")}</dt><dd>{selectedBoardId === "esp32c3" ? "ESP32-C3" : "ESP8266"}</dd></div><div><dt>{t("Прошивка")}</dt><dd>{t(selectedRelease?.tag_name ?? "Очікуємо версію")}</dd></div><div><dt>{t("Режим")}</dt><dd>{t(newDeviceMode ? "Перше встановлення" : "Оновлення")}</dd></div></dl><div className={`summary-note ${newDeviceMode ? "erase-note" : ""}`}><span aria-hidden="true">{newDeviceMode ? "!" : "✓"}</span>{t(newDeviceMode ? "Плата буде очищена. Wi-Fi налаштуєш після встановлення." : "Налаштування буде збережено та відновлено автоматично.")}</div></section>
-          <section className="card installer-help"><h2 id="help-title">{t("Перед початком")}</h2><ul className="checklist"><li>{t("Chrome або Edge на комп’ютері")}</li><li>{t("USB-кабель із передаванням даних")}</li><li>{t("Стабільне живлення та інтернет")}</li></ul><h3 className="faq-title">{t("Потрібна підказка?")}</h3><details><summary>{t("Плата не з’являється у списку")}</summary><p>{t("Спробуй інший USB-кабель та порт комп’ютера. Якщо використовується CH340 або CP210x, може знадобитися драйвер від виробника плати.")}</p></details><details><summary>{t("Не починається запис")}</summary><p>{t("Закрий інші програми з COM-портом. На ESP32-C3 затисни BOOT, коротко натисни RESET, відпусти BOOT і повтори запис. Якщо порт змінився, вибери пристрій знову.")}</p></details><details><summary>{t("Оновлення перервалося")}</summary><p>{t("Не перемикайся на перше встановлення. Перепідключи плату, повтори оновлення або віднови налаштування з резервної копії.")}</p></details><details><summary>{t("Карта ще не підключилася до Wi-Fi")}</summary><p>{t("Дочекайся запуску роутера. Для зміни мережі підключись до точки AlarmMap-Setup та відкрий 192.168.4.1. Потрібна мережа 2,4 ГГц.")}</p></details><a className="community-link" href={TELEGRAM_GROUP_URL} target="_blank" rel="noreferrer">{t("Допомога у спільноті") + " "}<span aria-hidden="true">↗</span></a></section>
-        </aside>
-      </div>
-
-      <details className="card advanced-settings" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}><summary>{t("Додаткові налаштування та діагностика")}<span>{t("MQTT, редактор конфігурації, QR-коди, файли прошивки та журнал")}</span></summary>
-        {advancedOpen ? <div className="advanced-content">
+        <a href="/profiles/ukrainealarm-air-6-states.json" download>{t("Початкові налаштування · JSON")}</a>
       <section className="grid two">
         <div className="card">
           <h2>{t("Інформація про пристрій")}</h2>
@@ -1940,10 +2133,11 @@ export default function Page() {
           <section className="card"><h2>{t("Журнал пристрою")}</h2><div className="log-box">{serialLines.length === 0 ? <div className="log-empty">{t("Підключи плату, щоб побачити повідомлення.")}</div> : serialLines.map((line, index) => <div key={`${index}-${line}`}>{line}</div>)}</div></section>
         </div> : null}
       </details>
+      </div>
       <footer className="installer-footer">
-        <span>{t("AlarmMini · Зроблено для своєї карти")}</span>
+        <span className="version-badge">{t("Інсталятор")} {installerPackage.version}</span>
+        <a href="/product">{english ? "About the map" : "Про карту"}</a>
         <a href="/downloads/AlarmMini_User_Manual_UA_EN.pdf" target="_blank" rel="noreferrer">{t("Посібник UA + EN · PDF")}</a>
-        <a href="/profiles/ukrainealarm-air-6-states.json" download>{t("Початкові налаштування · JSON")}</a>
         <a href={`${GITHUB_REPO_URL}/blob/main/LICENSE`} target="_blank" rel="noreferrer">{t("Умови використання")}</a>
         <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer">{t("Код проєкту ↗")}</a>
         <a href={SUPPORT_AUTHOR_URL} target="_blank" rel="noreferrer">{t("Підтримати автора ↗")}</a>

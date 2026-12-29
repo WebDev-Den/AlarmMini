@@ -20,8 +20,9 @@ function fixture(options = {}) {
   let deviceConfig = clone(backup);
   const context = vm.createContext({
     ...fallback, ...timeZones, installTimeZone: options.timeZone ?? timeZones.defaultZone, structuredClone, airPreset:clone(preset), useAirPreset:options.enabled ?? true,
-    selectedRelease:{tag_name:options.version ?? 'v2.1.2'}, serialSupported:true, canFlash:true,
-    manifest:{builds:[]}, freshInstallConfirmed:true, rememberedPortRef:{current:{}},
+    selectedRelease:{tag_name:options.version ?? 'v2.1.2'}, serialSupported:true, canFlash:true, english:false,
+    boardAssetList:[], withVerifiedFirmware:async (manifest,assets,origin,write)=>write(manifest),
+    manifest:{builds:[]}, freshInstallConfirmed:true, rememberedPortRef:{current:{}}, readerRef:{current:{}}, info:{hostname:'alarm-test'},
     installFallbackUrl:options.reserveUrl ?? '', installFallbackToken:'',
     backupHostnameRef:{current:''}, window:{location:{href:'https://installer.example/'}},
     setFlashBusy(){}, setIsFlashingFlow(){}, setFlashProgress(){}, resetPipeline(){}, setPipelineStep(){},
@@ -52,6 +53,29 @@ function fixture(options = {}) {
   vm.runInContext(helpers+flow,context);
   return {calls,backup,run:restore=>context.runFlashFlow(restore),context};
 }
+
+test('failed image verification never disconnects the reader or starts a flash', async () => {
+  for (const restore of [true,false]) {
+    const {context,run,calls} = fixture();
+    context.withVerifiedFirmware = async () => { throw Error('integrity failure'); };
+    await assert.rejects(run(restore), /integrity failure/);
+    assert.equal(calls.some(([event])=>['flash','disconnect','preset','restore'].includes(event)),false);
+  }
+});
+
+test('losing the reviewed USB session during preflight invalidates erase consent', async () => {
+  const {context,run,calls} = fixture({reserveUrl:'https://custom.example/status'});
+  context.verifyFallbackEndpoint = async () => { context.readerRef.current = null; };
+  await assert.rejects(run(false),/USB/);
+  assert.equal(calls.some(([event])=>event==='flash'),false);
+});
+
+test('a different device answering the final backup request cannot be updated', async () => {
+  const {context,run,calls} = fixture();
+  context.info.hostname = 'original-map';
+  await assert.rejects(run(true),/Запис не розпочато/);
+  assert.equal(calls.some(([event])=>event==='flash'),false);
+});
 
 test('installer and firmware share the supplied defaults including service credentials', () => {
   const {context}=fixture();

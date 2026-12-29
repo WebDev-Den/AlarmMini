@@ -1,0 +1,31 @@
+.showcase { padding-bottom: 48px; overflow-wrap: anywhere; }
+.hero, .info, .order { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); align-items: center; gap: 7%; padding-block: clamp(36px, 6vw, 84px); }
+.hero h1 { font-size: clamp(48px, 6.6vw, 96px); }
+.showcase p { font-size: 17px; color: var(--muted); margin: 18px 0 0; max-width: 62ch; text-wrap: pretty; }
+.hero .lead { color: var(--text); font-size: clamp(25px, 2.4vw, 38px); line-height: 1.13; letter-spacing: -.035em; text-wrap: balance; }
+.hero small { color: var(--muted); display: block; margin-top: 18px; }
+.demo :global(.product-shot) { margin: 0; width: 100%; }
+.demo :global(.product-shot)::before { right: 0; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 24px; margin-top: 32px; }
+.actions a, .info a { display: inline-flex; min-height: 48px; align-items: center; color: var(--brand); text-underline-offset: 4px; }
+.actions a:first-child { background: var(--brand); color: var(--bg); font-weight: 650; padding: 12px 22px; border-radius: 32px; text-decoration: none; }
+.actions a:first-child:hover { background: white; }
+.info { border-top: 1px solid var(--line); align-items: start; }
+.showcase h2 { font-size: clamp(24px, 2.2vw, 34px); letter-spacing: -.035em; margin: 0 0 20px; }
+.info dl { margin: 0 0 12px; }
+.info dl div, .info details { border-bottom: 1px solid var(--line); }
+.info dl div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; padding: 15px 0; }
+.info dt { color: var(--muted); }
+.info dd { margin: 0; }
+.info summary { cursor: pointer; padding: 15px 0; font-weight: 600; }
+.info summary::marker { color: var(--brand); }
+.info details p { margin: 0 0 20px; font-size: 16px; }
+.order { background: var(--card-2); border-radius: 26px; padding: clamp(22px, 4vw, 48px); grid-template-columns: 1fr auto; }
+.order .actions { margin: 0; }
+.order h2 { margin: 0; }
+@media (max-width: 850px) {
+  .hero, .info, .order { grid-template-columns: minmax(0, 1fr); gap: 36px; }
+  .demo { width: min(100%, 540px); justify-self: center; }
+  .showcase p:not(.lead) { font-size: 16px; }
+  .actions { margin-top: 22px; }
+}
