@@ -9,14 +9,14 @@
 #include <WiFiClientSecure.h>
 #else
 #include <ESP8266HTTPClient.h>
-#include <WiFiClientSecureBearSSL.h>
-#include <CertStoreBearSSL.h>
 #endif
 
 namespace {
 std::atomic<uint8_t> state{0}; // idle, requested, completed
 FallbackHttpResult result;
+#if defined(ESP32)
 char requestToken[fallbackContract::TOKEN_CAPACITY] = {};
+#endif
 
 // Bound response header bytes and reads; SDK TLS handshake has its own timeout.
 template<class Base> class LimitedClient : public Base {
@@ -39,10 +39,9 @@ public:
     using Base::connect;
     int connect(const char *host, uint16_t port) override {
         IPAddress address;
-        // Seed the SDK DNS cache with a bounded lookup, preserving the hostname
-        // for TLS SNI and certificate validation in the subsequent connection.
+        // Resolve once with a bounded timeout on the synchronous HTTP path.
         if (!WiFi.hostByName(host, address, 750)) return 0;
-        const int ok = Base::connect(host, port);
+        const int ok = Base::connect(address, port);
         Base::setTimeout(1000);
         return ok;
     }
@@ -90,8 +89,8 @@ public:
     size_t write(uint8_t value) override { return parser.write(char(value)) ? 1 : 0; }
 };
 
-template<class ClientType> void request(ClientType &client) {
-    const bool isTryvoha = strcmp(result.url, tryvoha::URL) == 0;
+template<class ClientType> void request(ClientType &client, const char *token) {
+    const bool isTryvoha = fallbackContract::HTTPS_SUPPORTED && strcmp(result.url, tryvoha::URL) == 0;
     HTTPClient http;
     http.setReuse(false);
     http.setTimeout(1000);
@@ -105,7 +104,7 @@ template<class ClientType> void request(ClientType &client) {
     http.addHeader("Accept", "application/json");
     http.addHeader("Accept-Encoding", "identity");
     http.addHeader("Cache-Control", "no-cache");
-    if (!isTryvoha && requestToken[0]) http.addHeader("Authorization", String("Bearer ") + requestToken);
+    if (!isTryvoha && token && token[0]) http.addHeader("Authorization", String("Bearer ") + token);
     const int code = http.GET();
     result.status = code;
     if (code == 200) {
@@ -114,7 +113,7 @@ template<class ClientType> void request(ClientType &client) {
         if (http.getSize() > (int)maxBody ||
             (encoding.length() && encoding != "identity")) result.status = -1003;
         else if (isTryvoha) {
-            // Keep this buffer off the ESP8266's small main-loop stack.
+            // Keep the streaming parser off the worker stack.
             auto *sink = new (std::nothrow) TryvohaBody;
             if (!sink) result.status = -1002;
             else {
@@ -135,23 +134,22 @@ template<class ClientType> void request(ClientType &client) {
     client.stop();
 }
 
-void fetch() {
+void fetch(const char *token) {
     result.body[0] = 0;
     result.updatedAt = 0;
     result.sourceTime = false;
     result.status = -1000;
     if (WiFi.status() != WL_CONNECTED || !fallbackContract::validUrl(result.url)) return;
-    const bool secure = strncmp(result.url, "https://", 8) == 0;
-    const size_t maxBytes = strcmp(result.url, tryvoha::URL) == 0 ? tryvoha::MAX_BODY + 4096 : 4096;
-    if (!secure) {
+    if (strncmp(result.url, "http://", 7) == 0) {
         LimitedClient<WiFiClient> client;
-        request(client);
+        request(client, token);
         return;
     }
+#if defined(ESP32)
+    const size_t maxBytes = strcmp(result.url, tryvoha::URL) == 0 ? tryvoha::MAX_BODY + 4096 : 4096;
     // Certificate validity must be checked using a synchronized clock.
     if (time(nullptr) < 1700000000) { result.status = -1005; return; }
     if (ESP.getFreeHeap() < 26000) { result.status = -1002; return; }
-#if defined(ESP32)
     extern const uint8_t roots[] asm("_binary_certificates_roots_bundle_start");
     extern const char commonRoots[] asm("_binary_certificates_common_roots_pem_start");
     static bool preferFullRoots = true;
@@ -161,7 +159,7 @@ void fetch() {
         if (full) client.setCACert(commonRoots);
         else client.setCACertBundle(roots);
         client.setHandshakeTimeout(5);
-        request(client);
+        request(client, token);
         if (result.status != -1) {
             if (result.status > 0 || result.status == -1003) preferFullRoots = full;
             return;
@@ -172,15 +170,6 @@ void fetch() {
         // Retry only a trust-chain error, using the alternate verified store.
         if (tlsError != -0x3000 && tlsError != -0x2700) return;
     }
-#else
-    static BearSSL::CertStore store;
-    static bool loaded = false;
-    if (!loaded) loaded = store.initCertStore(LittleFS, "/certs.idx", "/certs.ar") > 0;
-    if (!loaded) { result.status = -1006; return; }
-    LimitedClient<BearSSL::WiFiClientSecure> client(maxBytes);
-    client.setCertStore(&store);
-    client.setTimeout(1500);
-    request(client);
 #endif
 }
 
@@ -190,7 +179,7 @@ void work(void *) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (state.load(std::memory_order_acquire) != 1) continue;
-        fetch();
+        fetch(requestToken);
         memset(requestToken, 0, sizeof(requestToken));
         state.store(2, std::memory_order_release);
     }
@@ -201,20 +190,19 @@ void work(void *) {
 bool fallbackHttpBusy() { return state.load(std::memory_order_acquire) != 0; }
 
 bool fallbackHttpStart(const char *url, const char *token, uint32_t generation) {
-    if (fallbackHttpBusy() || !fallbackContract::validToken(token)) return false;
+    if (fallbackHttpBusy() || !fallbackContract::enabled(url) || !fallbackContract::validToken(token)) return false;
 #if defined(ESP32)
     if (!worker && xTaskCreate(work, "fallback-http", 8192, nullptr, 1, &worker) != pdPASS) return false;
+    snprintf(requestToken, sizeof(requestToken), "%s", token ? token : "");
 #endif
     snprintf(result.url, sizeof(result.url), "%s", url);
-    snprintf(requestToken, sizeof(requestToken), "%s", token ? token : "");
     result.generation = generation;
     state.store(1, std::memory_order_release);
 #if defined(ESP32)
     xTaskNotifyGive(worker);
 #else
-    // ESP8266 has no second task context; the bounded transport yields to Wi-Fi.
-    fetch();
-    memset(requestToken, 0, sizeof(requestToken));
+    // Synchronous: the caller owns the token until fetch returns.
+    fetch(token);
     state.store(2, std::memory_order_release);
 #endif
     return true;

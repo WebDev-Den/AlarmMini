@@ -14,6 +14,8 @@
 
 void scheduleRestart(unsigned long delayMs);
 void startupRequestWifiConnect();
+const char *startupRequestUsbScan(uint32_t id);
+bool startupScanBusy();
 extern char gHostname[];
 extern unsigned long gLoopMaxDurationMs;
 extern unsigned long gLoopSlowCount;
@@ -133,6 +135,8 @@ inline void sendDeviceInfo()
 {
     StaticJsonDocument<512> doc;
     doc["event"] = "device_info";
+    doc["wifiScan"] = true;
+    doc["httpsFallback"] = fallbackContract::HTTPS_SUPPORTED;
     doc["fw"] = FIRMWARE_VERSION;
     IPAddress ip = WiFi.localIP();
     if (ip[0] == 0)
@@ -196,15 +200,44 @@ inline void sendDiagnostics()
     doc["loopSlowCount"] = gLoopSlowCount;
     doc["loopIterations"] = gLoopIterationCount;
     wifiDiagnostics::append(doc.as<JsonObject>());
-    doc["fallbackConfigured"] = gConfig.fallbackUrl[0] != 0;
+    doc["fallbackConfigured"] = fallbackContract::enabled(gConfig.fallbackUrl);
     doc["alertsSource"] = alertsDataSource();
     doc["alertsFresh"] = alertsDataFresh();
     doc["fallbackHttpStatus"] = gFallbackHttpStatus;
-    doc["tryvohaHttpStatus"] = gTryvohaHttpStatus;
+    if (fallbackContract::HTTPS_SUPPORTED) doc["tryvohaHttpStatus"] = gTryvohaHttpStatus;
     doc["fallbackRequests"] = gFallbackRequests;
     doc["fallbackErrors"] = gFallbackErrors;
     serializeJson(doc, CONSOLE_PORT);
     CONSOLE_PORT.println();
+}
+
+inline void sendWifiScan(uint32_t id, int found)
+{
+    // Stream one escaped entry at a time instead of allocating a second scan list.
+    CONSOLE_PORT.print(F("{\"event\":\"wifi_scan\",\"id\":"));
+    CONSOLE_PORT.print(id);
+    if (found < 0) CONSOLE_PORT.print(F(",\"error\":\"scan_failed\""));
+    CONSOLE_PORT.print(F(",\"networks\":["));
+    unsigned sent = 0;
+    for (int i = 0; i < found && i < 255 && sent < 24; ++i) {
+        const String ssid = WiFi.SSID(i);
+        if (!ssid.length() || ssid.length() > 32) continue;
+        bool printable = true;
+        for (size_t j = 0; j < ssid.length(); ++j)
+            if (uint8_t(ssid[j]) < 32) printable = false;
+        if (!printable) continue;
+        StaticJsonDocument<128> item;
+        item["ssid"] = ssid;
+        item["rssi"] = WiFi.RSSI(i);
+#if defined(ESP8266)
+        item["open"] = WiFi.encryptionType(i) == ENC_TYPE_NONE;
+#else
+        item["open"] = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+#endif
+        if (sent++) CONSOLE_PORT.print(',');
+        serializeJson(item, CONSOLE_PORT);
+    }
+    CONSOLE_PORT.println(F("]}"));
 }
 
 inline void sendFactoryTest()
@@ -474,6 +507,7 @@ inline void handleSimpleProtocol(const char *line)
 
     if (strcmp(line, "factory:test") == 0)
     {
+        if (startupScanBusy()) return sendNack(line, "scan_busy");
         sendFactoryTest();
         return;
     }
@@ -625,8 +659,18 @@ inline void handleCommand(const char *cmd, const char *data, JsonVariantConst ro
 
     if (strcmp(cmd, "factory_test") == 0)
     {
+        if (startupScanBusy()) return sendNack(cmd, "scan_busy");
         sendAck(cmd);
         sendFactoryTest();
+        return;
+    }
+
+    if (strcmp(cmd, "wifi_scan") == 0)
+    {
+        const uint32_t id = root["id"] | 0U;
+        const char *error = id ? startupRequestUsbScan(id) : "invalid_id";
+        if (error) sendNack(cmd, error);
+        else sendAck(cmd);
         return;
     }
 
@@ -696,6 +740,11 @@ inline void handleCommand(const char *cmd, const char *data, JsonVariantConst ro
         if (root.isNull() || !root["url"].is<const char *>() ||
             !fallbackContract::validUrl(root["url"].as<const char *>())) {
             sendNack(cmd, "invalid_fallback_url");
+            return;
+        }
+        const char *url = root["url"].as<const char *>();
+        if (*url && !fallbackContract::enabled(url)) {
+            sendNack(cmd, "https_unsupported");
             return;
         }
         char previous[sizeof(gConfig.fallbackUrl)];

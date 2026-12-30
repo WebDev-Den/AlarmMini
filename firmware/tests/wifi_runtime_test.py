@@ -18,13 +18,13 @@ def main():
     globals_start = source.index("static DNSServer gProvisioningDns;")
     globals_end = source.index("static void _showStartupBounceFlagAnimation(")
     runtime_start = source.index("static void _startProvisioningDns()")
-    runtime_end = source.index("static bool _isProvisioningRequest(")
+    runtime_end = source.index("void startupProvisioningRegisterRoutes(")
     with tempfile.TemporaryDirectory(prefix="alarmmini-wifi-tests-") as temp:
         build = Path(temp)
         (build / "startup_runtime_under_test.h").write_text(
             source[globals_start:globals_end] + source[runtime_start:runtime_end], encoding="utf-8"
         )
-        for name in ("wifi_recovery_test", "wifi_runtime_test"):
+        for name, esp32 in [("wifi_recovery_test", False), ("wifi_runtime_test", False), ("wifi_runtime_test", True)]:
             executable = build / (name + ".exe")
             if os.name == "nt":
                 base = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)"))
@@ -32,7 +32,7 @@ def main():
                 if not setup:
                     raise SystemExit("MSVC x86 build tools are required")
                 command = ["cl", "/nologo", "/EHsc", "/std:c++17", "/utf-8", "/D_CRT_SECURE_NO_WARNINGS",
-                           f"/I{build}", str(tests / (name + ".cpp")), f"/Fe:{executable}"]
+                           *(["/DESP32"] if esp32 else []), f"/I{build}", str(tests / (name + ".cpp")), f"/Fe:{executable}"]
                 script = build / "build.cmd"
                 script.write_text(f'@call "{setup[-1]}" >nul\n@' + subprocess.list2cmdline(command) + "\n")
                 subprocess.run(["cmd", "/d", "/c", str(script)], cwd=build, check=True)
@@ -40,7 +40,7 @@ def main():
                 compiler = shutil.which("g++") or shutil.which("clang++")
                 if not compiler:
                     raise SystemExit("g++ or clang++ is required")
-                subprocess.run([compiler, "-m32", "-std=c++17", f"-I{build}",
+                subprocess.run([compiler, "-m32", "-std=c++17", *(["-DESP32"] if esp32 else []), f"-I{build}",
                                 str(tests / (name + ".cpp")), "-o", str(executable)], cwd=build, check=True)
             subprocess.run([str(executable)], cwd=build, check=True)
 

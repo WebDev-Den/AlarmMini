@@ -1,7 +1,7 @@
 # AlarmMini
 
 **Мапа тривог України · Ukraine alert map**
-ESP32-C3 SuperMini / ESP8266 Wemos D1 mini · UA / EN · v2.1.9
+ESP32-C3 SuperMini / ESP8266 Wemos D1 mini · UA / EN · v2.1.10
 
 [Відкрити інсталятор / Open installer](https://alarmmini.vercel.app) · [Посібник / User guide (PDF)](docs/AlarmMini_User_Manual_UA_EN.pdf) · [Реліз / Release](https://github.com/WebDev-Den/AlarmMini/releases/latest) · [Підтримка / Support](https://t.me/+j3zFZHE5gGoyNGYy)
 
@@ -17,8 +17,8 @@ AlarmMini перетворює компактну LED-мапу на зручни
 
 - Українська й англійська мови інсталятора, панелі та початкового налаштування Wi-Fi.
 - Адаптивна панель на самому пристрої: огляд мапи, кольори, нічний режим, калібрування та QR-етикетки.
-- Пріоритет джерел: MQTT → [Tryvoha.online](https://tryvoha.online) → власний HTTP/HTTPS URL із токеном у GET-параметрі. Єдині коди 0–5 і показ активного джерела у вебпанелі.
-- [Опис v2.1.9](documentation/releases/v2.1.9.md) та історія оновлень на сайті інсталятора.
+- ESP32-C3: MQTT → [Tryvoha.online](https://tryvoha.online) → власна адреса HTTP/HTTPS. ESP8266: MQTT → власна адреса HTTP за бажанням. Збережені HTTPS-адреси на ESP8266 неактивні. Не передавайте секрети через HTTP.
+- [Опис v2.1.10](documentation/releases/v2.1.10.md) та історія оновлень на сайті інсталятора.
 - Початковий JSON-профіль із шістьма станами, кольорами, MQTT і резервним API. Сервісний пароль та токен включені за дозволом автора; домашній Wi-Fi користувач налаштовує сам.
 - Пошук часового поясу за країною або містом, визначення з браузера, автоматичний літній/зимовий час. Підтримуються й зміщення на 30 та 45 хвилин.
 - Експорт та імпорт JSON; оновлення зі збереженням і перевіркою налаштувань.
@@ -52,7 +52,7 @@ AlarmMini turns a compact LED map into an easy-to-read Ukraine alert display. Se
 
 - Ukrainian and English throughout the installer, device dashboard and initial Wi-Fi setup.
 - Responsive dashboard hosted on the device: map overview, colours, night mode, calibration and QR labels.
-- MQTT updates with an HTTP/HTTPS fallback source and authorization-token support.
+- ESP32-C3: MQTT → Tryvoha.online → custom HTTP/HTTPS URL. ESP8266: MQTT → optional custom HTTP only. Stored HTTPS URLs remain inactive on ESP8266. Do not send secrets over HTTP.
 - A default JSON profile with six states, colours, MQTT and fallback API settings. Service credentials are included with the author's permission; users supply their own home Wi-Fi details.
 - Search time zones by country or city, detect your browser's zone, and switch automatically between summer and winter time. Half-hour and quarter-hour offsets are supported.
 - JSON export/import and firmware updates that preserve and verify settings.

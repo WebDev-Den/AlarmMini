@@ -25,9 +25,12 @@ def main():
             body += definition(uart, name) + '\n'
         body += uart[uart.index('class ConfigCrcWriter'):uart.index('inline void sendExportConfig()')]
         body += '}\n' + definition(web, 'sendJson') + '\n'
+        body += definition(web, 'handleGetAlerts') + '\n'
         body += definition(leds, 'ledsShowIfChanged') + '\n'
         (build / 'optimization_under_test.h').write_text(body, encoding='utf-8')
         led_runtime = leds[leds.index('static constexpr unsigned long LED_FRAME_INTERVAL_MS'):]
+        startup = (firmware / 'src/startup.h').read_text(encoding='utf-8')
+        led_runtime += '\n' + definition(startup, '_showStartupBounceFlagAnimation') + '\n'
         for name in ['handleCalibrateLed', 'handleCalibrateDone']:
             led_runtime += '\n' + definition(web, name) + '\n'
         (build / 'led_under_test.h').write_text(led_runtime, encoding='utf-8')

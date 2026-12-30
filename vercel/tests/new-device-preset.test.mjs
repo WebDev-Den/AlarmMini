@@ -17,10 +17,11 @@ const clone = value => JSON.parse(JSON.stringify(value));
 function fixture(options = {}) {
   const calls = [];
   const backup = {...clone(preset), w:{s:'Existing WiFi',p:'existing-only'}, m:{h:'existing.example',p:1883,t:'custom/states',u:'existing-user',s:'existing-only'}};
+  if (options.customColor) backup.sc['4'] = options.customColor;
   let deviceConfig = clone(backup);
   const context = vm.createContext({
     ...fallback, ...timeZones, installTimeZone: options.timeZone ?? timeZones.defaultZone, structuredClone, airPreset:clone(preset), useAirPreset:options.enabled ?? true,
-    selectedRelease:{tag_name:options.version ?? 'v2.1.2'}, serialSupported:true, canFlash:true, english:false,
+    selectedRelease:{tag_name:options.version ?? 'v2.1.2'}, selectedBoardId:options.board ?? 'esp32c3', serialSupported:true, canFlash:true, english:false,
     boardAssetList:[], withVerifiedFirmware:async (manifest,assets,origin,write)=>write(manifest),
     manifest:{builds:[]}, freshInstallConfirmed:true, rememberedPortRef:{current:{}}, readerRef:{current:{}}, info:{hostname:'alarm-test'},
     installFallbackUrl:options.reserveUrl ?? '', installFallbackToken:'',
@@ -95,6 +96,33 @@ test('installer and firmware share the supplied defaults including service crede
   assert.equal(preset.l.length,27);assert.equal(new Set(preset.l).size,25);
 });
 
+test('partial red is pure red by default but updating keeps custom colors and stored HTTPS settings', async () => {
+  const profile = JSON.parse(readFileSync(new URL('../../firmware/profiles/ukrainealarm-air-6-states.json', import.meta.url), 'utf8'));
+  for (const item of [profile, factory, preset]) {
+    assert.deepEqual(item.sc['4'].slice(0,3),[255,0,0]);
+    assert.deepEqual(item.sc['4'].slice(4,7),[255,0,0]);
+  }
+  const customColor = [255,80,80,160,255,80,80,16];
+  const {run,calls,backup}=fixture({board:'esp8266',version:'v2.1.10',customColor});
+  await run(true);
+  assert.deepEqual(calls.find(c=>c[0]==='restore')[1],backup);
+  assert.deepEqual(backup.sc['4'],customColor);
+  assert.equal(calls.some(c=>c[0]==='probe'),false);
+});
+
+test('ESP8266 v2.1.10 stops an explicit HTTPS override before probing or writing, not older releases or ESP32-C3', async () => {
+  const reserveUrl = 'https://example.org/alerts';
+  for (const restore of [true,false]) {
+    const {run,calls}=fixture({board:'esp8266',version:'v2.1.10',reserveUrl});
+    await assert.rejects(run(restore), /ESP8266.*HTTPS/);
+    assert.equal(calls.some(c=>['probe','flash','disconnect'].includes(c[0])),false);
+  }
+  for (const [board,version] of [['esp8266','v2.1.9'],['esp32c3','v2.1.10']]) {
+    const {run,calls}=fixture({board,version,reserveUrl}); await run(false);
+    assert.equal(calls.some(c=>c[0]==='reserve'),true);
+  }
+});
+
 test('first installation writes preset after flashing and checks actual firmware readback', async () => {
   const {run,calls}=fixture();await run(false);
   assert.deepEqual(calls.filter(c=>['flash','reconnect','preset','outcome'].includes(c[0])&&c[1]!=='idle').map(c=>c[0]),['flash','reconnect','preset','outcome']);
@@ -106,6 +134,7 @@ test('diagnostic logs redact URL query tokens', () => {
   const context = vm.createContext({});
   vm.runInContext(compile(page.slice(page.indexOf('function sanitizeLogLine'), page.indexOf('function createPipelineInitialState'))), context);
   assert.equal(context.sanitizeLogLine('GET https://example.com/status?token=secret%2Bvalue&format=json'), 'GET https://example.com/status?token=***&format=json');
+  assert.equal(context.compactJsonLog({event:'wifi_scan', networks:[{ssid:'Private'}]}), '[wifi_scan]');
   assert.equal(context.compactJsonLog({url:'https://example.com/status?x=1&token=secret',token:'legacy-secret'}), '{"url":"https://example.com/status?x=1&token=***","token":"***"}');
 });
 

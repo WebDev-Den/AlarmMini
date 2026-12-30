@@ -3,6 +3,7 @@ let MAX_LEDS = 0;
 let gLedMap = {};
 let currentConfig = {};
 let currentConfigSource = {};
+let httpsFallback = true;
 let currentAlerts = [];
 let customStateColors = {};
 let stateRgbaInputs = [];
@@ -753,6 +754,14 @@ function downloadApLabel() {
 }
 
 function applyDeviceInfo(info) {
+  // Older firmware has no capability flag and supports HTTPS on both boards.
+  httpsFallback = info.httpsFallback !== false;
+  $("sourceTryvoha").hidden = !httpsFallback;
+  if (!httpsFallback) {
+    window.AlarmI18n.text($("sourcePriority"), "Основне джерело — MQTT. Власний HTTP-сервер необов’язковий. Без резерву мапа зберігає останній стан і позначає дані як застарілі.");
+    window.AlarmI18n.attribute($("fallbackUrl"), "placeholder", "http://192.168.1.10/alerts");
+    window.AlarmI18n.text($("fallbackUrlHelp"), "ESP8266 не використовує HTTPS. Збережені HTTPS-адреси неактивні. Для HTTP використовуй лише довірену мережу без секретів. Формат: JSON-масив із 25 кодів у порядку MQTT.");
+  }
   const hostname = info.hostname || "";
   const ip = info.ip || "-";
   const adminPassword = info.adminPassword || "-";
@@ -1085,7 +1094,19 @@ function addStateColor() {
   renderStateColors(); updateDirtyState(); refreshMapPreview();
 }
 
+function validateFallbackUrl() {
+  const field = $("fallbackUrl");
+  const url = field.value.trim();
+  if (httpsFallback || !url || url === currentConfigSource.fu || url.startsWith("http://")) return;
+  const message = "ESP8266: вкажи локальну HTTP-адресу або залиш поле порожнім.";
+  field.setCustomValidity(window.AlarmI18n.t(message));
+  field.reportValidity();
+  field.setCustomValidity("");
+  throw new Error(message);
+}
+
 async function saveConfig(options = {}) {
+  validateFallbackUrl();
   validateStateRgbaInputs();
   const { silentSuccess = false } = options;
   const response = await fetch("/api/saveSettings", {
@@ -1106,6 +1127,7 @@ async function saveConfig(options = {}) {
 }
 
 async function saveCalibrationConfig() {
+  validateFallbackUrl();
   validateStateRgbaInputs();
   const fullPayload = buildPayload();
   const response = await fetch("/api/saveSettings", {
@@ -1408,12 +1430,16 @@ async function updateAlertsOnWeb() {
   polling = true;
   clearTimeout(alertPollTimer);
   try {
-    const alerts = await fetchJson("/api/alerts", {signal: window.AbortSignal?.timeout?.(8000)});
+    const snapshot = await fetchJson("/api/alerts?view=map", {signal: window.AbortSignal?.timeout?.(8000)});
+    if (!currentSessionReady) return;
+    const legacy = Array.isArray(snapshot);
+    const alerts = legacy ? snapshot : snapshot?.states;
     if (!Array.isArray(alerts) || alerts.length !== 25 || !alerts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
       throw new Error("Invalid alert data");
     }
     currentAlerts = alerts;
-    await updateRuntimeHealth(true);
+    if (legacy) await updateRuntimeHealth(true);
+    else displayHealth(snapshot, true);
     alertPollIntervalMs = ALERT_POLL_MIN_MS;
   } catch (error) {
     currentAlerts = [];

@@ -169,6 +169,18 @@ async function dashboard(browser) {
   health.alertsSource = 'http'; health.alertsFresh = true;
   await poll();
   assert.match(await crimea.getAttribute('class'),/map-region-alert/);
+  // A new MQTT heartbeat may arrive immediately after the map request. Its
+  // health must not turn an older, uninitialized map into a fresh all-clear.
+  routes['/api/alerts'] = request => new URL(request.url()).searchParams.get('view') === 'map'
+    ? {json:{...health, alertsFresh:false, alertsSource:'saved', states:Array(25).fill(0)}}
+    : {json:Array(25).fill(0)};
+  await poll();
+  assert.match(await crimea.getAttribute('class'),/unknown/);
+  assert.match(await page.innerText('#healthData'), /Stale/);
+  routes['/api/alerts'] = () => ({json:{...health, alertsSource:'mqtt', states:alerts}});
+  await poll();
+  assert.match(await crimea.getAttribute('class'),/map-region-alert/);
+  assert.match(await page.innerText('#healthMqtt'), /MQTT/);
   routes['/api/alerts'] = () => ({status:503,json:[]});
   await poll();
   assert.equal(await page.locator('#mapPreviewWrap .map-region-alert').count(),0);
@@ -183,6 +195,27 @@ async function dashboard(browser) {
   await page.click('#calStartBtn');
   await shot(page,'calibration');
   await page.click('#calCancelBtn');
+  await page.click('[data-tab=mqtt]');
+  assert.ok(await page.isVisible('#sourceTryvoha'));
+  info.httpsFallback = false;
+  routes['/api/config'] = () => ({json:{...JSON.parse(read('config.example.json')),fu:'https://reserve.test/map'}});
+  await page.reload();
+  await page.waitForSelector('#mapPreviewWrap svg', {state:'attached'});
+  await page.click('[data-tab=mqtt]');
+  assert.equal(await page.isVisible('#sourceTryvoha'), false);
+  assert.doesNotMatch(await page.innerText('#tab-mqtt'), /Tryvoha/);
+  assert.match(await page.innerText('#fallbackUrlHelp'), /HTTPS/);
+  assert.match(await page.getAttribute('#fallbackUrl','placeholder'), /^http:\/\//);
+  assert.equal(await page.inputValue('#fallbackUrl'), 'https://reserve.test/map');
+  assert.doesNotMatch(await page.innerText('#tab-mqtt'), /[А-Яа-яІіЇїЄє]/);
+  await page.evaluate(() => validateFallbackUrl());
+  await page.fill('#fallbackUrl','https://other.test/map');
+  await assert.rejects(page.evaluate(() => validateFallbackUrl()), /ESP8266:/);
+  await page.fill('#fallbackUrl','http://reserve.test/map');
+  await page.evaluate(() => validateFallbackUrl());
+  await page.click('.sidebar [data-locale=ua]');
+  assert.match(await page.innerText('#fallbackUrlHelp'), /не використовує HTTPS/);
+  assert.match(await page.getAttribute('#fallbackUrl','placeholder'), /^http:\/\//);
   await page.close();
   console.log('PASS dashboard, status, source changes, failed polls, Wi-Fi guide, mobile tabs');
 }

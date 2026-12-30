@@ -16,12 +16,14 @@ static uint32_t &clockMs = fakeMillis;
 #include "config.h"
 #include "animations.h"
 AppConfig gConfig{};
+static uint8_t gStartupBrightness = 255; // Settled ramp; boot covered by led_runtime_test.h.
 constexpr size_t CONFIG_JSON_CAPACITY = 6144;
 struct Pixels {
     uint32_t colors[MAX_LEDS]{};
     void setPixelColor(int index, uint32_t color) { colors[index] = color; }
 } strip;
 void ledsShowIfChanged() {}
+void finishMapFrame(bool) {} // Full calibration overlay covered by led_runtime_test.h.
 
 struct IPAddress {
     uint32_t value = 0;
@@ -150,6 +152,42 @@ static void publish(const std::string &payload, byte flags = 0, unsigned delayMs
     alertsFallbackTick();
 }
 
+#if defined(ESP8266)
+int main() {
+    WiFi.state = WL_CONNECTED;
+    clockMs = 1000;
+    gMqttConnected = true;
+    deliver(allStates("4"));
+    gMqttConnected = false;
+    alertsFallbackTick();
+    assert(!reserveStarted && !alertsDataFresh() && gAlerts[0] == 4);
+    strcpy(gConfig.fallbackUrl, "https://reserve.test/map");
+    clockMs += fallbackContract::POLL_MS;
+    alertsFallbackTick();
+    assert(!reserveStarted && !gFallbackErrors && gAlerts[0] == 4);
+    assert(!strcmp(gConfig.fallbackUrl, "https://reserve.test/map"));
+    strcpy(gConfig.fallbackUrl, "http://reserve.test/map");
+    alertsFallbackTick();
+    assert(reserveStarted == 1 && reserveBusy && !strcmp(reserveResponse.url, gConfig.fallbackUrl));
+    reserveResponse.status = 200;
+    strcpy(reserveResponse.body, allStates("2").c_str());
+    reserveReady = true;
+    alertsFallbackTick();
+    assert(alertsDataFresh() && !strcmp(alertsDataSource(), "http") && gAlerts[0] == 2);
+    clockMs += fallbackContract::POLL_MS;
+    alertsFallbackTick();
+    assert(reserveStarted == 2 && reserveBusy);
+    gMqttConnected = true;
+    deliver(allStates("1"));
+    assert(alertsDataFresh() && !strcmp(alertsDataSource(), "mqtt"));
+    gMqttConnected = false;
+    strcpy(reserveResponse.body, allStates("0").c_str());
+    reserveReady = true;
+    alertsFallbackTick();
+    assert(!alertsDataFresh() && gAlerts[0] == 1 && reserveStarted == 2);
+    std::puts("PASS ESP8266: no HTTPS or automatic probe, custom HTTP, MQTT recovery, delayed clear ignored");
+}
+#else
 static void testMqttLoop() {
     strcpy(gConfig.mqttHost, "broker.test");
     strcpy(gConfig.fallbackUrl, "https://reserve.test/map");
@@ -274,6 +312,28 @@ static void testMqttLoop() {
     assert(!gMqttConnected && !alertsMqttFresh(clockMs) && gMqttDataStale);
     assert(reserveBusy && std::string(reserveResponse.url) == tryvoha::URL && gAlerts[0] == 4);
     std::puts("PASS MQTT keepalive loss during loop immediately selects Tryvoha");
+
+    // A newer live alarm invalidates an outstanding clear even if the socket
+    // drops again before the HTTP worker returns.
+    reserveResponse.status = 200;
+    reserveResponse.updatedAt = time(nullptr);
+    memset(reserveResponse.tryvohaStates, 0, sizeof(reserveResponse.tryvohaStates));
+    gMqttConnected = true;
+    deliver(allStates("1"));
+    const auto alarmAt = gRegionStateChangedAt[0];
+    _mqttConnectionLost();
+    reserveReady = true;
+    alertsFallbackTick();
+    assert(gAlerts[0] == 1 && !gUsingHttpFallback && gRegionStateChangedAt[0] == alarmAt);
+    clockMs += fallbackContract::POLL_MS;
+    alertsFallbackTick();
+    assert(reserveBusy && std::string(reserveResponse.url) == tryvoha::URL);
+    clockMs += fallbackContract::POLL_MS; // A queued result has been waiting a full poll period.
+    reserveReady = true;
+    alertsFallbackTick();
+    assert(gUsingTryvohaFallback && gAlerts[0] == 0 && gAlerts[24] == 1);
+    assert(!reserveBusy); // Render first; ESP8266 must not block on the next GET yet.
+    std::puts("PASS late HTTP clear rejected after MQTT alarm and second disconnect; new reserve accepted");
 }
 
 int main(int argc, char **argv) {
@@ -330,6 +390,12 @@ int main(int argc, char **argv) {
     deliver(allStates("\"false\""));
     deliver("broken");
     assert(gFetchOk && gMqttMessagesReceived == 1 && gMqttPayloadErrors == 5);
+    const auto lastGood = gLastMqttMessageAt;
+    ++clockMs;
+    deliver(allStates("0") + allStates("1"));
+    deliver(allStates("false") + std::string("\0bad", 4));
+    deliver(allStates("00"));
+    assert(gMqttMessagesReceived == 1 && gMqttPayloadErrors == 8 && gLastMqttMessageAt == lastGood);
     for (bool state : gMqttAlerts) assert(state);
 
     // Full snapshot, state transitions beyond the old 256-byte capacity, and
@@ -378,6 +444,7 @@ int main(int argc, char **argv) {
     files[MQTT_SNAPSHOT_PATH] = goodSnapshot;
     assert(_loadMqttSnapshot());
     for (bool state : gMqttAlerts) assert(state);
+    for (auto changedAt : gRegionStateChangedAt) assert(!changedAt); // Restore, not a new alarm.
 
     // Repeated MQTT messages preserve the transition timestamp.
     memset(gAlerts, 0, sizeof(gAlerts));
@@ -431,6 +498,15 @@ int main(int argc, char **argv) {
 
     // Reserve contract: exact region order, integer codes, no partial application.
     AlertState decoded[REGIONS_COUNT] = {};
+    const auto mixed = std::string("[true, false, 255,") + allStates("1").substr(7);
+    for (size_t n = 0; n < mixed.size(); ++n) {
+        std::fill_n(decoded, REGIONS_COUNT, 4);
+        assert(!fallbackContract::parseStates(mixed.data(), n, decoded, REGIONS_COUNT, true));
+        for (auto state : decoded) assert(state == 4);
+    }
+    deliver(" \t" + mixed + "\r\n");
+    assert(gAlerts[0] == 1 && gAlerts[1] == 0 && gAlerts[2] == 255 && gAlerts[24] == 1);
+    std::puts("PASS MQTT framing: mixed states, whitespace, truncation, extra bytes and malformed clears");
     for (int selected = 0; selected < REGIONS_COUNT; ++selected) {
         auto payload = allStates("0");
         payload[1 + selected * 2] = '1';
@@ -777,3 +853,4 @@ int main(int argc, char **argv) {
     std::puts("PASS HTTP at millis zero, no old custom map revived after a full cycle");
     std::printf("PASS runtime regressions: MQTT/DNS/snapshot (%d power cuts), UART, multistate MQTT/HTTP/rendering/legacy snapshot\n", snapshotOperations);
 }
+#endif

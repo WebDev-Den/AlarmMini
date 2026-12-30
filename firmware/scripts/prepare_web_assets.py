@@ -200,7 +200,8 @@ def _prepare_assets():
     for root, _, files in os.walk(OUTPUT_DIR):
         for name in files:
             path = os.path.join(root, name)
-            if name.endswith(".d.ts") or name == "provision-keys.json":
+            if (name.endswith(".d.ts") or name == "provision-keys.json" or
+                    (env.subst("$PIOENV") == "esp8266" and name in {"certs.ar", "certs.idx"})):
                 os.remove(path)
                 continue
             ext = os.path.splitext(name)[1].lower()

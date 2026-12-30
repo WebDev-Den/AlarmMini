@@ -471,6 +471,7 @@ void handleGetInfo()
     doc["schemaVersion"] = CONFIG_SCHEMA_VERSION;
     doc["configVersion"] = CONFIG_DOCUMENT_VERSION;
     doc["nightSafetyCap"] = NIGHT_BRIGHTNESS_SAFE_CAP;
+    doc["httpsFallback"] = fallbackContract::HTTPS_SUPPORTED;
 #if defined(ESP8266)
     doc["esp8266Lite"] = true;
 #else
@@ -502,9 +503,19 @@ void handleGetAlerts()
         return;
 
     DynamicJsonDocument doc(1024);
-    JsonArray arr = doc.to<JsonArray>();
+    // The dashboard needs the source and freshness of these exact states.
+    // Keep the original array response for existing clients.
+    const bool snapshot = gServer.arg("view") == "map";
+    JsonArray arr = snapshot ? doc.createNestedArray("states") : doc.to<JsonArray>();
     for (int i = 0; i < REGIONS_COUNT; i++)
         arr.add(gAlerts[i]);
+    if (snapshot) {
+        doc["alertsSource"] = alertsDataSource();
+        doc["alertsFresh"] = gFetchOk && alertsDataFresh();
+        doc["wifiConnected"] = WiFi.status() == WL_CONNECTED;
+        doc["internetConnected"] = gInternetConnected;
+        doc["mqttConnected"] = gMqttConnected;
+    }
     sendJson(doc);
 }
 
@@ -587,8 +598,7 @@ void handleCalibrateDone()
         return;
 
     endCalibration();
-    strip.clear();
-    ledsShowIfChanged();
+    // The next map frame removes the marker without a blackout in between.
     LOG_INFO(LOG_CAT_CALIBRATION, "Calibration mode finished");
     addCors();
     gServer.send(200, "text/plain", "OK");
@@ -747,9 +757,9 @@ void handleHealth()
     doc["mqttDataStale"] = gMqttDataStale;
     doc["alertsSource"] = alertsDataSource();
     doc["alertsFresh"] = alertsDataFresh();
-    doc["fallbackConfigured"] = gConfig.fallbackUrl[0] != 0;
+    doc["fallbackConfigured"] = fallbackContract::enabled(gConfig.fallbackUrl);
     doc["fallbackHttpStatus"] = gFallbackHttpStatus;
-    doc["tryvohaHttpStatus"] = gTryvohaHttpStatus;
+    if (fallbackContract::HTTPS_SUPPORTED) doc["tryvohaHttpStatus"] = gTryvohaHttpStatus;
     doc["mqttUsingFallbackSnapshot"] = gUsingFallbackSnapshot;
     doc["internetConnected"] = gInternetConnected;
     doc["mqttReconnectAttempts"] = gMqttReconnectAttempts;
@@ -786,9 +796,9 @@ void handleSelfTest()
     doc["mqttDataStale"] = gMqttDataStale;
     doc["alertsSource"] = alertsDataSource();
     doc["alertsFresh"] = alertsDataFresh();
-    doc["fallbackConfigured"] = gConfig.fallbackUrl[0] != 0;
+    doc["fallbackConfigured"] = fallbackContract::enabled(gConfig.fallbackUrl);
     doc["fallbackHttpStatus"] = gFallbackHttpStatus;
-    doc["tryvohaHttpStatus"] = gTryvohaHttpStatus;
+    if (fallbackContract::HTTPS_SUPPORTED) doc["tryvohaHttpStatus"] = gTryvohaHttpStatus;
     doc["usingFallbackSnapshot"] = gUsingFallbackSnapshot;
     doc["webAssetsReady"] = gWebAssetsReady;
     doc["webAssetsMissingMask"] = gWebAssetsMissingMask;

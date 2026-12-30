@@ -131,17 +131,21 @@ void setup()
     platformSetHostname(gHostname);
     generateHardwareAdminPassword();
     ledsInit();
+    alertsLoadSnapshotOnce();
+    if (gFetchOk && hasActiveAlerts()) ledsHandle();
     resetTraceSetStage("wifi_start");
 
     uint8_t ledCount = max((int)gConfig.ledCount, 1);
     startupWifiWithEffect(ledCount);
     resetTraceSetStage("wifi_ready");
 
+#if !defined(ESP8266)
     if (MDNS.begin(gHostname))
     {
         MDNS.addService("http", "tcp", 80);
         LOG_INFO(LOG_CAT_SYSTEM, "mDNS http://%s.local", gHostname);
     }
+#endif
 
     const char *ntp1 = ntpServerOrDefault(gConfig.ntpServer1, "pool.ntp.org");
     const char *ntp2 = ntpServerOrDefault(gConfig.ntpServer2, "time.nist.gov");
@@ -169,9 +173,11 @@ void loop()
     applyConfiguredTimeZone();
     resetTraceHandle();
 #if defined(ESP8266)
-    MDNS.update();
+    if (gStationMdnsActive) MDNS.update();
 #endif
     alertsHandle();
+    // A disconnect in the same MQTT loop can immediately start a blocking GET.
+    if (gAlertsChanged) ledsHandle();
     alertsFallbackTick();
     if (!startupShowProvisioningEffect(gConfig.ledCount))
         ledsHandle();

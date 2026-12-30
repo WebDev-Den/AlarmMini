@@ -27,10 +27,10 @@ static bool gWifiConnectRequested = false;
 static bool gWifiDisconnectPending = false;
 static bool gProvisionScanStarted = false;
 static unsigned long gProvisionScanStartedAt = 0;
-#if ALARMMINI_FEATURE_WIFI_SCAN_PORTAL
 static unsigned long gProvisionScanLastAt = 0;
 static bool gProvisionScanHasRun = false;
-#endif
+static uint32_t gUsbScanId = 0; // The AP portal and USB share one radio and result buffer.
+namespace uartcfg { void sendWifiScan(uint32_t id, int found); }
 enum class ProvisionWifiState { Idle, Queued, Connecting, Saved, Failed };
 static ProvisionWifiState gProvisionWifiState = ProvisionWifiState::Idle;
 static char gProvisionWifiSsid[WIFI_SSID_MAXLEN] = {};
@@ -43,6 +43,19 @@ static bool _wifiReady()
     return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
 }
 
+#if defined(ESP8266)
+extern char gHostname[];
+static bool gStationMdnsActive = false;
+static unsigned long gStationMdnsAttemptAt = 0;
+
+static void _stopStationMdns()
+{
+    if (gStationMdnsActive) MDNS.end();
+    gStationMdnsActive = false;
+    gStationMdnsAttemptAt = 0;
+}
+#endif
+
 void startupRequestWifiConnect()
 {
     // Shared by UART and the portal: never tear down the AP from a request handler.
@@ -50,6 +63,37 @@ void startupRequestWifiConnect()
     gProvisionWifiState = ProvisionWifiState::Idle;
     memset(gProvisionWifiPass, 0, sizeof(gProvisionWifiPass));
     gProvisionWifiError = "";
+}
+
+bool startupScanBusy()
+{
+    return gProvisionScanStarted || gWifiRecovery.attempting || gWifiConnectRequested ||
+           gWifiDisconnectPending || gProvisionWifiState == ProvisionWifiState::Queued;
+}
+
+static int _provisionScanResult()
+{
+#if defined(ESP32)
+    // In AP+STA mode a scan can exceed Arduino-ESP32's 6 s polling limit.
+    // scanComplete() clears the running bit at that point, even while the
+    // radio is busy. Wait for the driver event or our own 15 s deadline.
+    if (WiFi.getStatusBits() & WIFI_SCANNING_BIT) return WIFI_SCAN_RUNNING;
+#endif
+    return WiFi.scanComplete();
+}
+
+const char *startupRequestUsbScan(uint32_t id)
+{
+    if (startupScanBusy()) return "scan_busy";
+    if (gProvisionScanHasRun && millis() - gProvisionScanLastAt < 15000UL)
+        return "scan_rate_limited";
+    WiFi.scanDelete();
+    if (WiFi.scanNetworks(true, false) != WIFI_SCAN_RUNNING)
+        return "scan_failed";
+    gUsbScanId = id;
+    gProvisionScanStarted = gProvisionScanHasRun = true;
+    gProvisionScanStartedAt = gProvisionScanLastAt = millis();
+    return nullptr;
 }
 
 static String _provisioningApSsid()
@@ -62,6 +106,12 @@ static void _showStartupBounceFlagAnimation(uint8_t ledCount,
                                             const Color& secondary,
                                             unsigned long frameIntervalMs)
 {
+    // Wi-Fi association can take 15 seconds. Keep saved alarms in retained
+    // mode instead of painting the startup flag over them.
+    if (gFetchOk && hasActiveAlerts()) {
+        ledsHandle();
+        return;
+    }
     static unsigned long lastFrameAt = 0;
     const unsigned long nowTick = millis();
     if (frameIntervalMs > 0 && nowTick - lastFrameAt < frameIntervalMs)
@@ -300,7 +350,7 @@ static void _sendProvisionNetworks(AlarmWebServer& server)
     return;
 #else
     // Only one async scan at a time; an association and a scan must not compete.
-    if (gWifiRecovery.attempting || gWifiConnectRequested ||
+    if (gUsbScanId || gWifiRecovery.attempting || gWifiConnectRequested ||
         gProvisionWifiState == ProvisionWifiState::Queued)
     {
         StaticJsonDocument<128> busy;
@@ -309,7 +359,7 @@ static void _sendProvisionNetworks(AlarmWebServer& server)
         _sendProvisionJson(server, busy, 409);
         return;
     }
-    int found = WiFi.scanComplete();
+    int found = gProvisionScanStarted ? _provisionScanResult() : -2;
     if (!gProvisionScanStarted)
     {
         if (gProvisionScanHasRun && millis() - gProvisionScanLastAt < 15000UL)
@@ -475,6 +525,7 @@ static void _startProvisioningDns()
     if (!gProvisioningDnsActive && gProvisioningApActive)
     {
         gProvisioningDns.setErrorReplyCode(DNSReplyCode::NoError);
+        gProvisioningDns.setTTL(0); // Don't cache setup addresses after leaving the AP.
         gProvisioningDnsActive = gProvisioningDns.start(53, "*", WiFi.softAPIP());
         if (!gProvisioningDnsActive)
             LOG_WARN(LOG_CAT_WIFI, "Setup DNS start failed; will retry");
@@ -555,16 +606,23 @@ void startupProvisioningHandle()
         gProvisioningDns.processNextRequest();
     _ensureProvisioningApRunning();
 
-    // Release abandoned scan results and recover a scan which never completes.
-    if (gProvisionScanStarted && now - gProvisionScanStartedAt >= 15000UL)
+    // Only the requesting transport may consume the SDK's scan results.
+    const int found = gProvisionScanStarted ? _provisionScanResult() : -2;
+    const bool expired = gProvisionScanStarted && now - gProvisionScanStartedAt >= 15000UL;
+    if (expired || (gUsbScanId && found != WIFI_SCAN_RUNNING))
     {
 #if defined(ESP32)
-        esp_wifi_scan_stop();
+        if (found == WIFI_SCAN_RUNNING) {
+            esp_wifi_scan_stop();
+            WiFi.scanComplete(); // Release the core's scanning bit on timeout.
+        }
 #endif
+        if (gUsbScanId) uartcfg::sendWifiScan(gUsbScanId, found);
+        gUsbScanId = 0;
         WiFi.scanDelete();
         gProvisionScanStarted = false;
     }
-    const bool scanning = gProvisionScanStarted && WiFi.scanComplete() == WIFI_SCAN_RUNNING;
+    const bool scanning = gProvisionScanStarted && found == WIFI_SCAN_RUNNING;
     const bool queued = gProvisionWifiState == ProvisionWifiState::Queued;
     if (!scanning && (gWifiConnectRequested || (queued && now - gProvisionWifiQueuedAt >= 250UL)))
     {
@@ -633,12 +691,34 @@ void startupProvisioningHandle()
     {
         if (!wasConnected)
             LOG_INFO(LOG_CAT_WIFI, "WiFi connected IP=%s", WiFi.localIP().toString().c_str());
+#if defined(ESP8266)
+        // The responder joins every live interface. Don't join the setup AP:
+        // pending IGMP reports can outlive its radio context during shutdown.
+        if (!gProvisioningRequired && !gStationMdnsActive && WiFi.getMode() == WIFI_STA &&
+            (!gStationMdnsAttemptAt || now - gStationMdnsAttemptAt >= 10000UL))
+        {
+            gStationMdnsAttemptAt = now;
+            gStationMdnsActive = MDNS.begin(gHostname);
+            if (gStationMdnsActive) MDNS.addService("http", "tcp", 80);
+        }
+#endif
         // Keep DNS/AP for a grace period so the phone receives status and the LAN IP.
-        if (gProvisioningRequired && !queued && !gWifiConnectRequested && gWifiRecovery.closeApDue(now))
+        if (gProvisioningRequired && !scanning && !queued && !gWifiConnectRequested && gWifiRecovery.closeApDue(now))
         {
             _stopProvisioningDns();
+#if defined(ESP8266)
+            _stopStationMdns();
+            // softAPdisconnect(true) also rewrites the live AP configuration.
+            // Disable just the AP interface, keeping the station connected.
+            if (!WiFi.mode(WIFI_STA))
+            {
+                _startProvisioningDns();
+                return;
+            }
+#else
             WiFi.softAPdisconnect(true);
             WiFi.mode(WIFI_STA);
+#endif
             gProvisioningApActive = false;
             gProvisioningRequired = false;
             LOG_INFO(LOG_CAT_WIFI, "Setup AP closed after stable WiFi connection");
@@ -652,6 +732,9 @@ void startupProvisioningHandle()
         {
             LOG_WARN(LOG_CAT_WIFI, "STA disconnect stuck; restarting WiFi radio");
             _stopProvisioningDns();
+#if defined(ESP8266)
+            _stopStationMdns();
+#endif
             WiFi.mode(WIFI_OFF);
             gProvisioningApActive = false;
             if (gProvisioningRequired)
@@ -687,6 +770,28 @@ bool startupServeProvisioningPage(AlarmWebServer &server)
 {
     if (!_isProvisioningRequest(server))
         return false;
+    // Keep the form and its relative API calls on the AP's own origin, not
+    // the hostname used by a phone's connectivity check.
+    if (server.method() != HTTP_GET && server.method() != HTTP_HEAD)
+    {
+        server.send(404, "text/plain", "Not found");
+        return true;
+    }
+    const String ip = WiFi.softAPIP().toString();
+    const String host = server.hostHeader();
+    if (server.uri() != "/" || (host.length() && host != ip && host != ip + ":80"))
+    {
+        server.sendHeader("Cache-Control", "no-store");
+        server.sendHeader("Location", "http://" + ip + "/");
+        server.send(302, "text/plain", "");
+        return true;
+    }
+    if (server.method() == HTTP_HEAD)
+    {
+        server.sendHeader("Cache-Control", "no-store");
+        server.send(200, "text/html; charset=utf-8", "");
+        return true;
+    }
     _sendProvisionPage(server);
     return true;
 }

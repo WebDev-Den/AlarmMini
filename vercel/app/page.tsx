@@ -12,8 +12,9 @@ import { ReleaseHistory } from "./release-history";
 import installerPackage from "../package.json";
 import airPreset from "../public/profiles/ukrainealarm-air-6-states.json";
 import { TimeZoneField } from "./time-zone-field";
+import { WifiPicker, nearbyNetworks, type WifiScan } from "./wifi-picker";
 import { defaultZone, isValid as isTimeZone, supportsTimeZone } from "../../firmware/work_data/timezone-utils";
-import { normalizeFallbackUrl, normalizeFallbackToken, supportsFallback, supportsFallbackToken, supportsMultiState, verifyFallbackEndpoint } from "./fallback-settings";
+import { isHttpOnlyTarget, normalizeFallbackUrl, normalizeFallbackToken, supportsFallback, supportsFallbackToken, supportsMultiState, verifyFallbackEndpoint } from "./fallback-settings";
 import { FallbackUrlField } from "./fallback-url-field";
 import QRCode from "qrcode";
 const CodeMirror = dynamic(() => import("@uiw/react-codemirror"), { ssr: false });
@@ -270,6 +271,7 @@ function sanitizeLogLine(raw: string) {
 
 function compactJsonLog(obj: any) {
   if (!obj || typeof obj !== "object") return "";
+  if (obj.event === "wifi_scan") return "[wifi_scan]";
   if (obj?.event === "config") {
     const cfg = obj?.config;
     const wifi = extractWifi(cfg);
@@ -466,6 +468,8 @@ export default function Page() {
   const [info, setInfo] = useState<DeviceInfo>(EMPTY_INFO);
   const [wifiSsid, setWifiSsid] = useState("");
   const [wifiPassword, setWifiPassword] = useState("");
+  const [wifiScan, setWifiScan] = useState<WifiScan>("idle");
+  const wifiScanId = useRef(0);
   const [networkTab, setNetworkTab] = useState<NetworkTab>("wifi");
   const [mqttHost, setMqttHost] = useState("");
   const [fallbackUrl, setFallbackUrl] = useState("");
@@ -821,6 +825,7 @@ export default function Page() {
   }
 
   function updateInfoFromPayload(payload: any) {
+    setWifiScan(previous => payload?.wifiScan === true ? (previous === "unsupported" ? "idle" : previous) : "unsupported");
     setInfo((previous) => ({
       fw: String(payload?.fw ?? previous.fw ?? "-"),
       ip: String(payload?.ip ?? previous.ip ?? "-"),
@@ -895,7 +900,7 @@ export default function Page() {
               // ignore invalid json lines
             }
           }
-          appendLog(line);
+          if (!line.includes('"wifi_scan"')) appendLog(line);
         }
       }
     })()
@@ -908,6 +913,7 @@ export default function Page() {
         } catch {}
         if (readerRef.current === reader) {
           readerRef.current = null;
+          setWifiScan("idle");
           setFreshInstallConfirmed(false);
           setPortState("idle");
           setStatus("USB відключено. Підключи плату, щоб продовжити.");
@@ -1190,7 +1196,33 @@ export default function Page() {
     }
   }
 
+  async function scanWifi() {
+    const reader = readerRef.current;
+    if (!reader || locked || wifiScan === "unsupported") return;
+    if (pendingRef.current) return setWifiScan("busy");
+    const id = ++wifiScanId.current;
+    setWifiScan("searching");
+    try {
+      // The ACK only starts the scan. Never reset or reconnect a board on scan timeout.
+      const result = await sendAndWaitInternal(JSON.stringify({ cmd: "wifi_scan", id }),
+        obj => obj?.event === "wifi_scan" && obj.id === id, 18000, false);
+      if (readerRef.current !== reader) return;
+      setWifiScan(result.error ? "failed" : nearbyNetworks(result.networks));
+    } catch (error) {
+      if (readerRef.current !== reader) return;
+      const reason = error instanceof Error ? error.message : "";
+      setWifiScan(reason === "unknown_cmd" ? "unsupported" :
+        reason === "scan_busy" || reason === "scan_rate_limited" ? "busy" : "failed");
+    }
+  }
+
+  function changeWifiName(ssid: string) {
+    if (ssid !== wifiSsid) setWifiPassword("");
+    setWifiSsid(ssid);
+  }
+
   async function cmdSetWifi() {
+    if (wifiScan === "searching") return;
     await ensureConnected(true);
     if (!wifiSsid) throw new Error("Введи назву Wi-Fi мережі.");
     if (new TextEncoder().encode(wifiSsid).length > 32 || new TextEncoder().encode(wifiPassword).length > 63) {
@@ -1457,6 +1489,9 @@ export default function Page() {
     if (freshConfig && !supportsMultiState(selectedRelease?.tag_name ?? "")) throw new Error("Для шаблону UkraineAlarm AIR · 6 станів вибери прошивку 2.1.0 або новішу.");
     if (freshConfig && buildConfigValidationErrors(freshConfig).length) throw new Error("Шаблон налаштувань некоректний. Запис не розпочато.");
     const reserveUrl = normalizeFallbackUrl(installFallbackUrl);
+    if (reserveUrl.startsWith("https://") && isHttpOnlyTarget(selectedBoardId, selectedRelease?.tag_name ?? "")) {
+      throw new Error(english ? "ESP8266 does not support HTTPS in this release. Clear the custom URL in step 1." : "ESP8266 у цій версії не підтримує HTTPS. Очисть поле резервного URL на кроці 1.");
+    }
     const reserveToken = "";
     if (reserveUrl && !supportsFallback(selectedRelease?.tag_name ?? "")) throw new Error("Для резервного API вибери прошивку 2.0.7 або новішу.");
     if (!serialSupported || !canFlash || !manifest) throw new Error("Спочатку вибери плату та доступну версію прошивки.");
@@ -1576,7 +1611,7 @@ export default function Page() {
     }
     await cmdGetInfo();
     setFlashOutcome("success");
-    setFlashStatus(restoreSettings ? "Оновлення завершено. Усі налаштування відновлено й перевірено." : freshConfig ? "AlarmMini встановлено. Кольори, MQTT і резервний API записано й перевірено. Налаштуй свій Wi-Fi." : "AlarmMini встановлено. Тепер підключи пристрій до Wi-Fi.");
+    setFlashStatus(restoreSettings ? "Оновлення завершено. Усі налаштування відновлено й перевірено." : "AlarmMini встановлено. Тепер підключи пристрій до Wi-Fi.");
   }
 
   async function runRecoveryWizard() {
@@ -1628,10 +1663,14 @@ export default function Page() {
 
   const english = locale === "en";
   const boardName = selectedBoard?.chipFamily;
+  const httpOnlyTarget = isHttpOnlyTarget(selectedBoardId, selectedRelease?.tag_name ?? "");
   const manualName = BOARD_TARGETS.find(board => board.id === manualBoardId)?.chipFamily;
-  const locked = probing || flashBusy || waitActive || portState === "connecting" || fallbackSaving;
+  const scanning = wifiScan === "searching";
+  const locked = probing || flashBusy || waitActive || portState === "connecting" || fallbackSaving || scanning;
   const complete = flashOutcome === "success";
   const connected = portState === "connected";
+  const wifiPickerProps = { english, value: wifiSsid, scan: wifiScan, disabled: !connected || locked || timeZoneSaving,
+    onScan: scanWifi, onChange: changeWifiName };
   const needsRelease = !releasesLoading && !releaseReady;
 
   const boardChoices = <fieldset className="choice-grid" disabled={locked}>
@@ -1785,6 +1824,7 @@ export default function Page() {
               </> : boardName && <p>{manualName && manualName !== boardName
                 ? (english ? `USB detected ${boardName}. We automatically selected its firmware instead of ${manualName}.` : `Через USB визначено ${boardName}. Автоматично вибрали прошивку для ${boardName} замість ${manualName}.`)
                 : (english ? "We detected the chip via USB and selected the firmware automatically." : "Чип визначено через USB. Прошивку вибрано автоматично.")}</p>}
+              {httpOnlyTarget && <p className="notice warning">{english ? "ESP8266 uses MQTT and an optional HTTP source. Saved HTTPS addresses are kept but inactive. Tryvoha is unavailable on this board." : "ESP8266 використовує MQTT і, за бажанням, власне HTTP-джерело. Збережені HTTPS-адреси залишаться в налаштуваннях, але не працюватимуть. Tryvoha на цій платі недоступна."}</p>}
               {newDeviceMode ? detection !== "unsupported" && <label className="erase-confirm">
                 <input type="checkbox" checked={freshInstallConfirmed} disabled={locked || !connected || !canFlash || releasesLoading || presetUnsupported} onChange={(e) => setFreshInstallConfirmed(e.target.checked)} />
                 <span>{t("Розумію: наявні налаштування цієї плати буде видалено.")}</span>
@@ -1816,7 +1856,7 @@ export default function Page() {
                 <p>{t("Якщо Wi-Fi вже був налаштований, карта спробує підключитися автоматично. Якщо роутер недоступний, з’явиться мережа")} <strong>{info.apSsid}</strong>.</p>
                 <p>{t("Підключись телефоном до цієї мережі та відкрий")} <strong>192.168.4.1</strong>{t(". Або введи домашній Wi-Fi тут, поки USB підключено.")}</p>
                 <form onSubmit={(event) => {event.preventDefault();void cmdSetWifi().catch(showActionError);}}>
-                  <label>{t("Назва домашньої Wi-Fi мережі")}<input name="wifi-ssid" value={wifiSsid} onChange={(event) => setWifiSsid(event.target.value)} autoComplete="off" spellCheck={false} required /></label>
+                  <WifiPicker {...wifiPickerProps} name="wifi-ssid" label={t("Назва домашньої Wi-Fi мережі")} />
                   <label>{t("Пароль Wi-Fi")}<input name="wifi-password" type="password" autoComplete="new-password" value={wifiPassword} onChange={(event) => setWifiPassword(event.target.value)} /></label>
                   <button className="btn" disabled={!connected || locked}>{t("Зберегти Wi-Fi на платі")}</button>
                 </form>
@@ -1853,8 +1893,8 @@ export default function Page() {
         <details className="reserve-settings"><summary><GuideIcon name="signal" />{t("Резервний канал даних")}</summary>
           <div className="help-content">
               {step !== 1 && <p>{english ? "Return to the first step to change this address." : "Щоб змінити адресу, повернися до першого кроку."}</p>}
-              <FallbackUrlField id="install-fallback-url" value={installFallbackUrl} onChange={setInstallFallbackUrl} firmwareVersion={selectedRelease?.tag_name} disabled={locked || step !== 1} />
-              <p className="hint">{t("Від v2.1.7: MQTT → Tryvoha → власний URL. Власне джерело опитується кожні 30 секунд, коли перші два недоступні; відповідь — JSON-масив із 25 кодів 0–255 у порядку MQTT.")}</p>
+              <FallbackUrlField id="install-fallback-url" value={installFallbackUrl} onChange={setInstallFallbackUrl} firmwareVersion={selectedRelease?.tag_name} httpOnly={httpOnlyTarget} disabled={locked || step !== 1} />
+              <p className="hint">{english ? "From v2.1.10, ESP8266 uses MQTT → optional HTTP only. Do not send secrets over HTTP. ESP32-C3 keeps MQTT → Tryvoha → custom URL. Return a JSON array of 25 codes (0–255) in MQTT order." : "Від v2.1.10 на ESP8266: MQTT → власний HTTP за бажанням. Не передавай секрети через HTTP. На ESP32-C3: MQTT → Tryvoha → власний URL. Формат відповіді: JSON-масив із 25 кодів 0–255 у порядку MQTT."}</p>
               <p className="hint">{t("Порожнє поле збереже наявну адресу під час оновлення. Потрібна прошивка 2.0.7 або новіша.")}</p>
               <a className="hint" href={`${GITHUB_REPO_URL}/blob/main/documentation/http-fallback.md`} target="_blank" rel="noreferrer">{t("Порядок областей і приклад відповіді ↗")}</a>
           </div>
@@ -1876,7 +1916,7 @@ export default function Page() {
         <div className="card">
           <h2>{t("Інформація про пристрій")}</h2>
           <div className="row gap">
-            <button className="btn" disabled={flashBusy || portState !== "connected"} onClick={() => void cmdGetInfo().catch(showActionError)}>{" " + t("Оновити інформацію") + " "}</button>
+            <button className="btn" disabled={locked || !connected} onClick={() => void cmdGetInfo().catch(showActionError)}>{" " + t("Оновити інформацію") + " "}</button>
           </div>
           <div className="kv-grid">
             <div><span>FW</span><strong>{info.fw}</strong></div>
@@ -1897,14 +1937,14 @@ export default function Page() {
                 <p className="hint">{t("Готові наклейки для корпусу: окремо web-доступ і окремо AP налаштування.")}</p>
               </div>
               <div className="qr-actions no-print">
-                <button className="btn primary" disabled={portState !== "connected" || flashBusy} onClick={() => void refreshInfoAndLabels().catch(showActionError)}>{" " + t("Прочитати з плати") + " "}</button>
+                <button className="btn primary" disabled={!connected || locked} onClick={() => void refreshInfoAndLabels().catch(showActionError)}>{" " + t("Прочитати з плати") + " "}</button>
                 <button className="btn" disabled={!adminQrSrc} onClick={printQrLabels}>{" " + t("Друк QR") + " "}</button>
               </div>
             </div>
 
             <div className="qr-toolbelt no-print">
               <div className="qr-tool-actions">
-                <button className="btn" disabled={portState !== "connected" || flashBusy} onClick={() => void checkWebInterface().catch(showActionError)}>{" " + t("Перевірити web UI") + " "}</button>
+                <button className="btn" disabled={!connected || locked} onClick={() => void checkWebInterface().catch(showActionError)}>{" " + t("Перевірити web UI") + " "}</button>
                 <a className="btn" href={adminUrl || "#"} target="_blank" rel="noreferrer" aria-disabled={!adminUrl}>{" " + t("Відкрити web panel") + " "}</a>
                 <a className="btn" href={healthUrl || "#"} target="_blank" rel="noreferrer" aria-disabled={!healthUrl}>{" " + t("Відкрити /health") + " "}</a>
                 {ipWebUrl ? (
@@ -1989,16 +2029,13 @@ export default function Page() {
 
           {networkTab === "wifi" ? (
             <div className="tab-panel" id="network-panel" role="tabpanel" aria-labelledby="network-tab-wifi">
+              <WifiPicker {...wifiPickerProps} name="advanced-wifi-ssid" label={english ? "Network name (SSID)" : "Назва мережі (SSID)"} />
               <label>
-                SSID
-                <input value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value)} />
-              </label>
-              <label>
-                Password
+                {t("Пароль Wi-Fi")}
                 <input type="password" autoComplete="new-password" name="advanced-wifi-password" value={wifiPassword} onChange={(e) => setWifiPassword(e.target.value)} />
               </label>
               <div className="row gap">
-                <button className="btn" disabled={flashBusy || portState !== "connected"} onClick={() => void cmdSetWifi().catch(showActionError)}>{" " + t("Зберегти Wi‑Fi") + " "}</button>
+                <button className="btn" disabled={locked || !connected} onClick={() => void cmdSetWifi().catch(showActionError)}>{" " + t("Зберегти Wi‑Fi") + " "}</button>
               </div>
             </div>
           ) : (
@@ -2025,11 +2062,11 @@ export default function Page() {
                 <input type="password" autoComplete="new-password" name="mqtt-password" value={mqttPassword} onChange={(e) => setMqttPassword(e.target.value)} />
               </label>
               <div className="row gap">
-                <button className="btn" disabled={flashBusy || portState !== "connected"} onClick={() => void cmdSetMqtt().catch(showActionError)}>{" " + t("Зберегти MQTT") + " "}</button>
+                <button className="btn" disabled={locked || !connected} onClick={() => void cmdSetMqtt().catch(showActionError)}>{" " + t("Зберегти MQTT") + " "}</button>
               </div>
               <FallbackUrlField id="fallback-url" value={fallbackUrl} onChange={value => { setFallbackUrl(value); setFallbackToken(value.trim() === downloadedConfig?.fu ? String(downloadedConfig.ft ?? "") : ""); }} token={fallbackToken} firmwareVersion={info.fw} disabled={flashBusy || waitActive || fallbackSaving} />
               <p className="hint">{t("25 значень у порядку MQTT: 0/1 або 0–255 з прошивкою 2.1.0+. Очисти поле й збережи, щоб вимкнути резерв.")}</p>
-              <button className="btn" disabled={flashBusy || fallbackSaving || portState !== "connected"} onClick={() => void cmdSetFallbackUrl().catch(showActionError)}>{t(fallbackSaving ? "Перевіряємо й зберігаємо…" : "Зберегти резервний URL")}</button>
+              <button className="btn" disabled={locked || !connected} onClick={() => void cmdSetFallbackUrl().catch(showActionError)}>{t(fallbackSaving ? "Перевіряємо й зберігаємо…" : "Зберегти резервний URL")}</button>
             </div>
           )}
         </div>
@@ -2039,15 +2076,15 @@ export default function Page() {
         <h2>{t("Часовий пояс")}</h2>
         <TimeZoneField id="device-time-zone" value={timeZone} onChange={setTimeZone} disabled={flashBusy || waitActive || timeZoneSaving || portState !== "connected" || !supportsTimeZone(info.fw)} />
         {!supportsTimeZone(info.fw) ? <p className="hint">{t("Для зміни часового поясу потрібна прошивка 2.1.5 або новіша.")}</p> : null}
-        <button className="btn" disabled={flashBusy || waitActive || timeZoneSaving || portState !== "connected" || !supportsTimeZone(info.fw)} onClick={() => void cmdSetTimeZone().catch(showActionError)}>{t(timeZoneSaving ? "Зберігаємо…" : "Зберегти часовий пояс")}</button>
+        <button className="btn" disabled={locked || timeZoneSaving || !connected || !supportsTimeZone(info.fw)} onClick={() => void cmdSetTimeZone().catch(showActionError)}>{t(timeZoneSaving ? "Зберігаємо…" : "Зберегти часовий пояс")}</button>
       </section>
 
       <section className="card">
         <h2>{t("Редактор конфігурації")}</h2>
         <div className="row gap">
-          <button className="btn primary" onClick={() => setConfigModalOpen(true)}>{" " + t("Відкрити редактор конфігу") + " "}</button>
-          <button className="btn" disabled={portState !== "connected" || flashBusy} onClick={() => void cmdGetConfig().catch(showActionError)}>{" " + t("Зчитати конфігурацію") + " "}</button>
-          <button className="btn" disabled={flashBusy || portState !== "connected"} onClick={() => void cmdSetConfig().catch(showActionError)}>{" " + t("Зберегти конфігурацію") + " "}</button>
+          <button className="btn primary" disabled={scanning} onClick={() => setConfigModalOpen(true)}>{" " + t("Відкрити редактор конфігу") + " "}</button>
+          <button className="btn" disabled={!connected || locked} onClick={() => void cmdGetConfig().catch(showActionError)}>{" " + t("Зчитати конфігурацію") + " "}</button>
+          <button className="btn" disabled={locked || !connected} onClick={() => void cmdSetConfig().catch(showActionError)}>{" " + t("Зберегти конфігурацію") + " "}</button>
           <div className="status-pill">{t(backupAvailable ? "Backup: знайдено" : "Backup: відсутній")}</div>
           {dangerousWriteArmed ? <div className="status-pill">{t("Підтвердження порожнього JSON: увімкнено")}</div> : null}
         </div>

@@ -15,6 +15,12 @@ constexpr int WIFI_OFF = 0;
 constexpr int WIFI_AP = 2;
 constexpr int WIFI_AP_STA = 3;
 constexpr int WIFI_SCAN_RUNNING = -1;
+#if defined(ESP32)
+constexpr int WIFI_SCANNING_BIT = 1;
+constexpr int WIFI_SCAN_DONE_BIT = 2;
+static int scanStops = 0;
+static void esp_wifi_scan_stop() { ++scanStops; }
+#endif
 constexpr int WIFI_SSID_MAXLEN = 64;
 constexpr int WIFI_PASS_MAXLEN = 64;
 constexpr const char* AP_NAME = "AlarmMap-Setup";
@@ -35,7 +41,10 @@ struct IPAddress
         : address(uint32_t(a) << 24 | uint32_t(b) << 16 | uint32_t(c) << 8 | d) {}
     bool operator==(const IPAddress& other) const { return address == other.address; }
     bool operator!=(const IPAddress& other) const { return !(*this == other); }
-    String toString() const { return std::to_string(address); }
+    String toString() const {
+        return std::to_string(address >> 24) + "." + std::to_string((address >> 16) & 255) + "." +
+               std::to_string((address >> 8) & 255) + "." + std::to_string(address & 255);
+    }
 };
 
 struct FakeWifi
@@ -45,6 +54,7 @@ struct FakeWifi
     int scanValue = -2;
     int beginCalls = 0;
     int apCalls = 0;
+    int apDisconnectCalls = 0;
     int disconnectCalls = 0;
     int scanDeleteCalls = 0;
     uint32_t beginDuration = 0;
@@ -81,8 +91,25 @@ struct FakeWifi
     bool softAP(const char* ssid, const char*, int, int, int)
     { ++apCalls; if (apOk) accessSsid = ssid; return apOk; }
     bool softAPdisconnect(bool)
-    { accessSsid.clear(); accessIp = {}; modeValue = WIFI_STA; return true; }
-    int scanComplete() const { return scanValue; }
+    { ++apDisconnectCalls; accessSsid.clear(); accessIp = {}; modeValue = WIFI_STA; return true; }
+    int scanNetworks(bool async, bool hidden) {
+        if (!async || hidden) std::abort();
+        return scanValue = WIFI_SCAN_RUNNING;
+    }
+#if defined(ESP32)
+    int getStatusBits() const {
+        return scanValue == WIFI_SCAN_RUNNING ? WIFI_SCANNING_BIT : scanValue >= 0 ? WIFI_SCAN_DONE_BIT : 0;
+    }
+    uint32_t scanStart = 0;
+#endif
+    int scanComplete() {
+#if defined(ESP32)
+        // Arduino-ESP32 clears the scanning bit after 300 ms/channel * 20,
+        // even when the radio is still scanning in AP+STA mode.
+        if (scanValue == WIFI_SCAN_RUNNING && tick - scanStart > 6000) scanValue = -2;
+#endif
+        return scanValue;
+    }
     void scanDelete() { ++scanDeleteCalls; scanValue = -2; }
     int begin(const char* ssid, const char* pass)
     {
@@ -101,8 +128,14 @@ struct DNSServer
     bool active = false;
     int startCalls = 0;
     int processed = 0;
+    uint32_t ttl = 60;
+    void setTTL(uint32_t seconds) { ttl = seconds; }
     void setErrorReplyCode(DNSReplyCode) {}
-    bool start(int, const char*, IPAddress) { ++startCalls; active = startOk; return startOk; }
+    bool start(int port, const char* domain, IPAddress ip) {
+        ++startCalls;
+        active = startOk && port == 53 && String(domain) == "*" && ip == IPAddress(192, 168, 4, 1);
+        return active;
+    }
     void stop() { active = false; }
     void processNextRequest() { ++processed; }
 };
@@ -135,6 +168,39 @@ static bool storageSaveCurrentConfig()
     return saveOk;
 }
 
+static uint32_t scanId;
+static int scanCount;
+namespace uartcfg {
+void sendWifiScan(uint32_t id, int found) { scanId = id; scanCount = found; }
+}
+enum { HTTP_GET, HTTP_HEAD, HTTP_POST };
+struct AlarmWebServer
+{
+    IPAddress local = IPAddress(192, 168, 4, 1);
+    String host = "192.168.4.1", path = "/", location, cache;
+    int verb = HTTP_GET, status = 0;
+    AlarmWebServer& client() { return *this; }
+    IPAddress localIP() const { return local; }
+    String hostHeader() const { return host; }
+    String uri() const { return path; }
+    int method() const { return verb; }
+    void sendHeader(String key, String value) {
+        if (key == "Location") location = value;
+        if (key == "Cache-Control") cache = value;
+    }
+    void send(int code, const char*, const char*) { status = code; }
+};
+static void _sendProvisionPage(AlarmWebServer& server) { server.status = 200; }
+#if !defined(ESP32)
+#define ESP8266 1
+char gHostname[] = "alarm-test";
+static struct FakeMdns {
+    int starts = 0, stops = 0, services = 0;
+    bool begin(const char*) { ++starts; return true; }
+    void addService(const char*, const char*, int) { ++services; }
+    void end() { ++stops; }
+} MDNS;
+#endif
 #include "startup_runtime_under_test.h"
 
 static void require(bool condition, const char* message)
@@ -150,6 +216,11 @@ static void reset()
 {
     tick = 0;
     WiFi = {};
+#if defined(ESP8266)
+    gStationMdnsActive = false;
+    gStationMdnsAttemptAt = 0;
+    MDNS = {};
+#endif
     gConfig = {};
     gWifiRecovery = {};
     gProvisioningDns = {};
@@ -191,6 +262,43 @@ static void queueCandidate(const char* ssid = "new-router", const char* pass = "
     snprintf(gProvisionWifiPass, sizeof(gProvisionWifiPass), "%s", pass);
     gProvisionWifiState = ProvisionWifiState::Queued;
     gProvisionWifiQueuedAt = millis();
+}
+
+static void setupRedirects()
+{
+    reset();
+    startupProvisioningHandle();
+    require(gProvisioningApActive && gProvisioningDnsActive && !WiFi.beginCalls, "empty Wi-Fi starts AP and DNS");
+    require(gProvisioningDns.ttl == 0, "do not cache AP DNS replies");
+    for (const char* path : {"/generate_204", "/gen_204", "/hotspot-detect.html", "/library/test/success.html",
+                             "/connecttest.txt", "/ncsi.txt", "/redirect", "/", "/other"}) {
+        AlarmWebServer probe;
+        probe.host = "probe.example";
+        probe.path = path;
+        require(startupServeProvisioningPage(probe) && probe.status == 302 && probe.location == "http://192.168.4.1/" &&
+                probe.cache == "no-store", "HTTP probes redirect to the local setup IP without caching");
+    }
+    for (const char* host : {"192.168.4.1", "192.168.4.1:80", ""}) {
+        AlarmWebServer page;
+        page.host = host;
+        require(startupServeProvisioningPage(page) && page.status == 200 && page.location.empty(), "no setup redirect loop");
+    }
+    AlarmWebServer probe;
+    probe.path = "/generate_204";
+    probe.verb = HTTP_HEAD;
+    require(startupServeProvisioningPage(probe) && probe.status == 302, "HEAD probe by IP redirects");
+    AlarmWebServer post;
+    post.verb = HTTP_POST;
+    post.path = "/other";
+    require(startupServeProvisioningPage(post) && post.status == 404 && post.location.empty(), "do not redirect POST requests");
+    AlarmWebServer lan;
+    lan.local = IPAddress(192, 168, 1, 55);
+    require(!startupServeProvisioningPage(lan) && !lan.status && !_requireProvisioningRequest(lan) && lan.status == 403,
+            "no portal or provisioning API on station interface");
+    AlarmWebServer closed;
+    gProvisioningRequired = false;
+    require(!startupServeProvisioningPage(closed), "no interception after setup");
+    std::cout << "PASS: empty Wi-Fi, AP HTTP redirects, canonical setup page, station isolation\n";
 }
 
 static void apAndDnsFailuresRecover()
@@ -239,8 +347,23 @@ static void lateRouterAndRuntimeDrop()
     linkUp(gConfig.wifiSsid);
     startupProvisioningHandle();
     require(gWifiRecovery.connected && gProvisioningApActive, "connection must retain AP status grace");
+#if defined(ESP8266)
+    require(!MDNS.starts, "do not join multicast while setup AP is active");
+#endif
     tick = 82000;
+#if defined(ESP8266)
+    WiFi.modeOk = false;
     startupProvisioningHandle();
+    require(gProvisioningRequired && gProvisioningDnsActive && !MDNS.starts, "failed mode switch keeps setup reachable");
+    WiFi.modeOk = true;
+#endif
+    startupProvisioningHandle();
+#if defined(ESP8266)
+    require(!WiFi.apDisconnectCalls, "disable ESP8266 AP in one mode change without reconfiguring the live AP");
+    startupProvisioningHandle();
+    startupProvisioningHandle();
+    require(MDNS.starts == 1 && MDNS.services == 1, "start mDNS once on the station after closing AP");
+#endif
     require(!gProvisioningRequired && !gProvisioningDnsActive && WiFi.getMode() == WIFI_STA,
             "stable success must close portal");
     tick = 90000;
@@ -253,6 +376,15 @@ static void lateRouterAndRuntimeDrop()
     tick = 120000;
     startupProvisioningHandle();
     require(gProvisioningApActive && gProvisioningDnsActive, "extended runtime loss must start AP plus DNS");
+#if defined(ESP8266)
+    tick += 1000;
+    linkUp(gConfig.wifiSsid);
+    startupProvisioningHandle();
+    tick += 30000;
+    startupProvisioningHandle();
+    startupProvisioningHandle();
+    require(MDNS.stops == 1 && MDNS.starts == 2 && MDNS.services == 2, "leave multicast before AP teardown and re-advertise on STA");
+#endif
 }
 
 static void candidateWaitsForScanAndDhcp()
@@ -361,8 +493,62 @@ static void staleLinkMustNotValidateWrongPassword()
             "stuck disconnect must time out and leave a working setup AP");
 }
 
+static void usbScanIsReadOnly()
+{
+    reset();
+    setCredentials();
+    linkUp("saved-router");
+    startupProvisioningHandle();
+    require(!startupRequestUsbScan(33), "USB scan accepted on active station");
+    require(startupRequestUsbScan(34) != nullptr, "second request must not take over");
+    startupProvisioningHandle();
+    require(!scanId && startupScanBusy(), "async scan pending");
+    WiFi.scanValue = 3;
+    startupProvisioningHandle();
+    require(scanId == 33 && scanCount == 3 && !startupScanBusy(), "result and cleanup");
+    require(startupRequestUsbScan(35) != nullptr, "rate limit repeated requests");
+    tick += 16000;
+    require(!startupRequestUsbScan(36), "rescan after cooldown");
+    tick += 16000;
+    startupProvisioningHandle();
+    require(scanId == 36 && scanCount < 0 && !startupScanBusy(), "timeout releases scan");
+    require(!saveCalls && !WiFi.beginCalls && _wifiReady(), "no writes or reconnects");
+    gWifiRecovery.start(tick);
+    require(startupRequestUsbScan(37) != nullptr, "do not interrupt association");
+}
+
+#if defined(ESP32)
+static void slowApScan()
+{
+    reset();
+    scanId = 0;
+    _startProvisioningAp();
+    WiFi.scanStart = tick;
+    require(!startupRequestUsbScan(57), "start AP+STA scan");
+    tick += 6001;
+    startupProvisioningHandle();
+    require(!scanId && startupScanBusy(), "do not abort a slow AP+STA scan at the SDK's 6s deadline");
+    tick += 1909;
+    WiFi.scanValue = 4;
+    startupProvisioningHandle();
+    require(scanId == 57 && scanCount == 4 && !startupScanBusy(), "slow scan delivered once");
+    tick += 16000;
+    WiFi.scanStart = tick;
+    const int before = scanStops;
+    require(!startupRequestUsbScan(58), "start stalled scan");
+    tick += 15001;
+    startupProvisioningHandle();
+    require(scanStops == before + 1 && scanId == 58 && scanCount < 0 && !startupScanBusy(), "stop stalled radio after 15s");
+}
+#endif
+
 int main()
 {
+    setupRedirects();
+    usbScanIsReadOnly();
+#if defined(ESP32)
+    slowApScan();
+#endif
     apAndDnsFailuresRecover();
     lateRouterAndRuntimeDrop();
     candidateWaitsForScanAndDhcp();

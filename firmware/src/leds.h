@@ -17,6 +17,7 @@ void ledsShowIfChanged(bool force = false) {
 
 static constexpr unsigned long LED_FRAME_INTERVAL_MS = 33UL;
 static constexpr unsigned long LED_SOFTSTART_MS = 1500UL;
+static uint8_t gStartupBrightness = 255;
 static constexpr unsigned long INTERNET_OFFLINE_AUTONOMOUS_DEFAULT_MS = 60000UL;
 static unsigned long gLastLedFrameAt = 0;
 static unsigned long gInternetOfflineSinceMs = 0;
@@ -92,7 +93,7 @@ Color ukraineYellowColor(uint8_t alpha = 255) {
 }
 
 uint8_t modeBrightnessLimit(bool night) {
-    return night ? gConfig.night.maxBrightness : 255;
+    return night ? min<uint8_t>(gConfig.night.maxBrightness, gStartupBrightness) : gStartupBrightness;
 }
 
 Color capColorForMode(Color color, bool night) {
@@ -106,10 +107,17 @@ Color capColorForAnimation(Color color, const AnimationConfig& cfg, bool night) 
     return color;
 }
 
-void renderCalibrationFrame() {
-    strip.clear();
-    if (gCalibrationIndex >= 0 && gCalibrationIndex < MAX_LEDS)
-        strip.setPixelColor(gCalibrationIndex, strip.Color(255, 255, 255));
+// Apply the marker only after rendering the map. Never overwrite an active
+// region, including duplicate LEDs and the last known state during an outage.
+void finishMapFrame(bool night) {
+    if (gCalibrationActive) {
+        const uint8_t level = modeBrightnessLimit(night);
+        for (int i = 0; i < MAX_LEDS; ++i) {
+            const int region = i < gConfig.ledCount ? gConfig.ledRegion[i] : -1;
+            if (gFetchOk && region >= 0 && region < REGIONS_COUNT && gAlerts[region]) continue;
+            strip.setPixelColor(i, i == gCalibrationIndex ? strip.Color(level, level, level) : 0);
+        }
+    }
     ledsShowIfChanged();
 }
 
@@ -205,6 +213,13 @@ float fixedTransitionBrightness(unsigned long elapsedMs, bool alertState, bool n
     return constrain(visible, 0.20f, 1.0f);
 }
 
+// Smallest representable signal in the dominant channel(s). Black stays off.
+uint32_t minimumAlertColor(uint8_t r, uint8_t g, uint8_t b) {
+    const uint8_t peak = max(r, max(g, b));
+    if (!peak) return 0;
+    return (r == peak ? 0x010000UL : 0) | (g == peak ? 0x000100UL : 0) | (b == peak ? 1UL : 0);
+}
+
 uint32_t fixedAlertClearColor(
     const Color& target,
     bool night,
@@ -229,7 +244,8 @@ uint32_t fixedAlertClearColor(
     //  - never drop below 20% of allowed max during pulse envelope.
     active.a = (uint8_t)(allowedMax * effectBrightness);
     if (active.a < floorAlpha) active.a = floorAlpha;
-    return applyColorBrightness(active, 1.0f);
+    const uint32_t color = applyColorBrightness(active, 1.0f);
+    return alertState && !color ? minimumAlertColor(target.r, target.g, target.b) : color;
 }
 
 uint32_t scalePackedColor(uint32_t color, float brightness) {
@@ -315,7 +331,7 @@ void renderRetainedState(bool night, bool mqttLost) {
         strip.setPixelColor(i, 0);
     }
 
-    ledsShowIfChanged();
+    finishMapFrame(night);
 }
 
 void renderRetainedStateWithPulse(bool night, bool mqttLost) {
@@ -328,14 +344,20 @@ void renderRetainedStateWithPulse(bool night, bool mqttLost) {
 
     for (int i = 0; i < gConfig.ledCount; i++) {
         uint32_t baseColor = retainedStateColorForLed(i, night, now, offlineCfg, logicalCount);
-        strip.setPixelColor(i, scalePackedColor(baseColor, pulseBrightness));
+        const int region = gConfig.ledRegion[i];
+        const bool alarm = region >= 0 && region < REGIONS_COUNT && gAlerts[region];
+        uint32_t color = scalePackedColor(baseColor, pulseBrightness);
+        if (alarm && baseColor && !color) {
+            color = minimumAlertColor(baseColor >> 16, (baseColor >> 8) & 255, baseColor & 255);
+        }
+        strip.setPixelColor(i, color);
     }
 
     for (int i = gConfig.ledCount; i < MAX_LEDS; i++) {
         strip.setPixelColor(i, 0);
     }
 
-    ledsShowIfChanged();
+    finishMapFrame(night);
 }
 
 void renderAlertClearState(bool night) {
@@ -380,14 +402,17 @@ void renderAlertClearState(bool night) {
     }
 
     for (int i = gConfig.ledCount; i < MAX_LEDS; i++) strip.setPixelColor(i, 0);
-    ledsShowIfChanged();
+    finishMapFrame(night);
 }
 
 void ledsHandle() {
     const unsigned long now = millis();
-    if (now - gLastLedFrameAt < LED_FRAME_INTERVAL_MS) {
+    // Rate-limit animation only. A new region state must reach the strip
+    // before the next loop can process a different packet or block on I/O.
+    if (!gAlertsChanged && now - gLastLedFrameAt < LED_FRAME_INTERVAL_MS) {
         return;
     }
+    gAlertsChanged = false;
     gLastLedFrameAt = now;
 
     // A completed transition must not appear recent again after millis() wraps.
@@ -397,22 +422,21 @@ void ledsHandle() {
 
     bool night = isNightMode();
 
-    // Soft-start helps avoid current spikes right after boot. The night cap is
-    // also applied globally as a last-resort safety net before any frame render.
+    // Apply soft start and night limits as caps before RGB quantization.
+    // A second multiplier in the NeoPixel driver can turn a dim alarm off.
     static bool softStartComplete = false;
     if (now >= LED_SOFTSTART_MS) softStartComplete = true;
-    const uint8_t startupBrightness = softStartComplete
+    gStartupBrightness = softStartComplete
         ? 255
         : (uint8_t)max(20UL, (now * 255UL) / LED_SOFTSTART_MS);
-    strip.setBrightness(night ? min<uint8_t>(startupBrightness, modeBrightnessLimit(true)) : startupBrightness);
 
     // A closed tab or a lost phone connection may never send /done. Leave the
     // draft untouched and resume the latest map in this same frame.
     if (gCalibrationActive && now - gCalibrationLastStepAt >= CALIBRATION_IDLE_MS) {
         endCalibration();
     }
-    if (gCalibrationActive) {
-        renderCalibrationFrame();
+    if (gCalibrationActive && (!gFetchOk || !hasActiveAlerts())) {
+        finishMapFrame(night);
         return;
     }
 

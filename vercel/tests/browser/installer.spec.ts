@@ -124,6 +124,77 @@ test('mobile layout remains inside the viewport', async ({ page }) => {
   await page.screenshot({ path: 'test-results/installer-mobile.png', fullPage: true });
 });
 
+test('USB Wi-Fi picker lists nearby networks without writing or reusing another password', async ({ page }) => {
+  await page.addInitScript(() => {
+    let rx: ReadableStreamDefaultController;
+    const writes: string[] = (window as any).wifiWrites = [];
+    const send = (data: object) => rx.enqueue(new TextEncoder().encode(JSON.stringify(data) + '\n'));
+    const port: any = {
+      async open() {
+        this.readable = new ReadableStream({start(c) { rx = c; }});
+        this.writable = new WritableStream({write(chunk) {
+          const line = new TextDecoder().decode(chunk).trim();
+          if (line === 'get:info') return send({event:'device_info', fw:'test', hostname:'demo', wifiScan:true});
+          if (line === 'get:config') return send({event:'config', config:{w:{s:'Original',p:'demo-only'}}});
+          if (line.startsWith('set:wifi ')) {
+            writes.push(line);
+            return send({status:'ACK',cmd:'set:wifi'});
+          }
+          const {cmd,id} = JSON.parse(line);
+          if (cmd !== 'wifi_scan') return;
+          if (id === 2) return send({status:'NACK',cmd,reason:'scan_rate_limited'});
+          if (id === 3) return send({event:cmd,id,networks:[]});
+          if (id === 4) return send({status:'NACK',cmd,reason:'unknown_cmd'});
+          send({status:'ACK',cmd});
+          send({event:cmd,id:id+1,networks:[]});
+          (window as any).finishScan = () => send({event:cmd,id,networks:[
+            {ssid:'Guest',rssi:-80,open:true}, {ssid:'',rssi:-30,open:true},
+            {ssid:'Дім <2.4>',rssi:-45,open:false}, {ssid:'Guest',rssi:-65,open:true},
+          ]});
+        }});
+      },
+    };
+    Object.defineProperty(navigator, 'serial', { value: {requestPort:async () => port} });
+  });
+  await page.goto('/');
+  await page.locator('.next').click();
+  await page.locator('[aria-labelledby=usb-title] .primary').click();
+  await expect(page.locator('#flash-title')).toBeVisible();
+  await page.locator('.advanced-settings > summary').click();
+  const panel = page.locator('#network-panel');
+  const scan = panel.getByRole('button',{name:'Знайти мережі'});
+  await expect(scan).toBeEnabled({timeout:3000});
+  await scan.click();
+  await expect(panel.getByRole('button',{name:/Пошук/})).toBeDisabled();
+  await expect(panel.getByRole('button',{name:/Зберегти Wi/})).toBeDisabled();
+  await expect(page.locator('.flash-primary')).toBeDisabled();
+  await page.evaluate(() => (window as any).finishScan());
+  const items = panel.getByRole('listitem');
+  await expect(items).toHaveCount(2);
+  await expect(items.first()).toContainText('Дім <2.4>');
+  await expect(items.last()).toContainText('Відкрита');
+  const ssid = panel.getByRole('textbox',{name:/SSID/});
+  await expect(ssid).toHaveValue('Original');
+  await expect(panel.locator('input[type=password]')).toHaveValue('demo-only');
+  await panel.screenshot({path:'test-results/usb-wifi.png'});
+  await page.setViewportSize({width:360,height:800});
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBeTruthy();
+  await items.first().getByRole('button').click();
+  await expect(ssid).toHaveValue('Дім <2.4>');
+  await expect(panel.locator('input[type=password]')).toHaveValue('');
+  expect(await page.evaluate(() => (window as any).wifiWrites)).toEqual([]);
+  await scan.click();
+  await expect(panel.getByRole('status')).toContainText('15 секунд');
+  await scan.click();
+  await expect(panel.getByRole('status')).toContainText('Мереж не знайдено');
+  await scan.click();
+  await expect(scan).toBeDisabled();
+  await expect(panel.getByRole('status')).toContainText('вручну');
+  await ssid.fill('Hidden');
+  await panel.getByRole('button',{name:/Зберегти Wi/}).click();
+  await expect.poll(() => page.evaluate(() => (window as any).wifiWrites)).toEqual(['set:wifi {"ssid":"Hidden","password":""}']);
+});
+
 test('missing board assets block flashing for that release', async ({ page }) => {
   await page.route('**/api/releases', route => route.fulfill({ json: [{ ...release, assets: release.assets.filter(asset => !asset.name.includes('esp8266')) }] }));
   await page.goto('/');
@@ -173,6 +244,10 @@ test('a fresh backup failure never falls back to an older browser backup or star
   await page.getByRole('button', {name: 'Підключити через USB'}).click();
   await expect(page.locator('#install-fallback-url')).toHaveValue('https://example.com/alerts.json');
   await expect(page.locator('#flash-title')).toBeVisible();
+  await page.locator('.advanced-settings > summary').click();
+  await expect(page.locator('#network-panel .wifi-message')).toContainText('не підтримує пошук');
+  await expect(page.locator('input[name=advanced-wifi-ssid]')).toBeEditable();
+  await page.locator('.advanced-settings > summary').click();
   await page.getByRole('button', {name: 'Назад'}).click();
   await page.getByRole('button', {name: 'Назад'}).click();
   await page.locator('#install-fallback-url').fill('');

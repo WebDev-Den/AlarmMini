@@ -55,6 +55,14 @@ export async function verifyFallbackEndpoint(value: string, tokenValue = "", sig
   }
 }
 
+// Official release targets only. A connected device reports its own capabilities.
+export function isHttpOnlyTarget(board: string | null, version: string): boolean {
+  const match = version.match(/^v?(\d+)\.(\d+)\.(\d+)(?:$|-)/);
+  if (board !== "esp8266" || !match) return false;
+  const [, major, minor, patch] = match.map(Number);
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 10)));
+}
+
 export function supportsFallback(version: string): boolean {
   const match = version.match(/^v?(\d+)\.(\d+)\.(\d+)(?:$|-)/);
   if (!match) return false;

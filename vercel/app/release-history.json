@@ -1,5 +1,19 @@
 [
   {
+    "version": "2.1.10",
+    "date": "2026-12-30",
+    "ua": [
+      "На ESP8266 залишили MQTT і необов’язковий HTTP. Збережені HTTPS-адреси не видаляються, але не працюють. На ESP32-C3 залишили Tryvoha та HTTPS.",
+      "Активна тривога має пріоритет над анімаціями й калібруванням. У нових профілях часткова червона тривога світиться чистим червоним. Збережені кольори не змінюються.",
+      "Виберіть мережу Wi-Fi зі списку, який бачить мапа через USB. Для оновлення локальної панелі встановіть прошивку й LittleFS зі збереженням налаштувань."
+    ],
+    "en": [
+      "ESP8266 uses MQTT and optional HTTP only. Saved HTTPS URLs are retained but inactive. ESP32-C3 keeps Tryvoha and HTTPS.",
+      "Active alerts take priority over effects and calibration. New profiles use pure red for partial red alerts. Your saved colors stay unchanged.",
+      "Select a Wi-Fi network detected by the map over USB. To update the local dashboard, install both firmware and LittleFS using the option that preserves settings."
+    ]
+  },
+  {
     "version": "2.1.9",
     "date": "2026-12-29",
     "ua": [

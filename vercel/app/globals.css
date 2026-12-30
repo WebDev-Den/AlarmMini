@@ -473,6 +473,24 @@ input, .select, .config-area {
   margin-top: 2px;
 }
 
+.wifi-picker { min-width: 0; margin-bottom: 10px; }
+.wifi-field { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
+.wifi-field label { flex: 1 1 180px; min-width: 0; margin: 0; }
+.wifi-field input { min-width: 0; width: 100%; min-height: 44px; }
+.wifi-field .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.wifi-message:not(:empty) { margin-top: 10px; font-size: 14px; color: var(--muted); }
+.wifi-list { display: grid; gap: 6px; max-height: 240px; overflow: auto; margin: 8px 0 14px; padding: 3px; list-style: none; }
+.wifi-list button {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px;
+  width: 100%; min-height: 48px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--bg); color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.wifi-list bdi { overflow-wrap: anywhere; white-space: pre-wrap; }
+.wifi-list span { color: var(--muted); font-size: 13px; }
+.wifi-list button:is(:hover, :focus-visible, [aria-pressed=true]) { border-color: var(--brand); background: var(--card-2); }
+.wifi-list button[aria-pressed=true] bdi { color: var(--brand); font-weight: 700; }
+@media (max-width: 480px) { .wifi-field .btn { width: 100%; } }
+
 .hint {
   color: var(--muted);
   margin: 10px 0;

@@ -117,7 +117,7 @@
       calibration: {
         title: "Привʼязка LED до областей",
         intro: "Калібрування працює у двох режимах одночасно: крок за кроком і швидкий перехід по будь-якому LED. Логіка вибору області лишається тією ж: мапа, список областей, кнопки назад/далі та підсвітка фізичного LED.",
-        stepHint: "Підсвічено фізично на пристрої",
+        stepHint: "Вибраний світлодіод світиться білим, а під час тривоги зберігає колір загрози.",
         quickNote: "Швидкий перехід по LED справа",
         mapTab: "Мапа",
         regionsTab: "Області",
@@ -484,7 +484,7 @@
                   <span class="data-source" id="sourceCustom">Власний URL</span>
                 </div>
                 <p class="field-hint" id="dataSourceStatus" role="status">Перевіряємо джерело даних…</p>
-                <p class="field-hint">Пріоритет: MQTT → Tryvoha → власний URL. Відновлене джерело з вищим пріоритетом повертається автоматично.</p>
+                <p class="field-hint" id="sourcePriority">Пріоритет: MQTT → Tryvoha → власний URL. Відновлене джерело з вищим пріоритетом повертається автоматично.</p>
                 <div class="field-group">
                   <label for="fallbackUrl" class="field-label">Резервний URL</label>
                   <input type="url" id="fallbackUrl" class="field-input" maxlength="255" autocomplete="off" spellcheck="false" placeholder="https://example.com/alerts?token=…" aria-describedby="fallbackUrlHelp">
@@ -584,7 +584,7 @@
                       </div>
                       <div class="cal-progress-info">
                         <span class="cal-step-num" id="calStepLabel">LED 1 / 27</span>
-                        <span id="calStepHint">Підсвічено фізично на пристрої</span>
+                        <span id="calStepHint">Вибраний світлодіод світиться білим, а під час тривоги зберігає колір загрози.</span>
                       </div>
                     </div>
                     <div class="cal-mode-note">Швидкий перехід по LED нижче</div>

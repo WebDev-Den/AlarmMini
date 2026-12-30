@@ -65,6 +65,8 @@ struct WiFiClient {
     void stop() { network.stopped = true; }
 };
 struct Server {
+    std::string view;
+    std::string arg(const char* key) { assert(std::string(key) == "view"); return view; }
     size_t length = 0;
     int status = 0;
     void setContentLength(size_t value) { length = value; }
@@ -72,6 +74,11 @@ struct Server {
     WiFiClient client() { return {}; }
 } gServer;
 void addCors() {}
+bool ensureAuthorized() { return true; }
+AlertState gAlerts[REGIONS_COUNT]{};
+bool gFetchOk = false, gInternetConnected = true, gMqttConnected = true;
+bool alertsDataFresh() { return true; }
+const char* alertsDataSource() { return "mqtt"; }
 struct Pixels {
     uint8_t data[MAX_LEDS * 3U]{};
     unsigned shows = 0;
@@ -173,6 +180,25 @@ int main() {
     assert(network.output.empty() && network.stopped && network.calls == 1);
     DynamicJsonDocument tiny(16); tiny["array"].to<JsonArray>().add(1);
     sendJson(tiny); assert(gServer.status == 503);
+
+    for (bool legacy : {true, false}) {
+        gServer.view = legacy ? "" : "map";
+        for (bool ready : {false, true}) {
+            network = {};
+            gFetchOk = ready;
+            gAlerts[0] = ready ? 4 : 0;
+            handleGetAlerts();
+            DynamicJsonDocument response(1024);
+            assert(gServer.status == 200 && !deserializeJson(response, network.output));
+            const auto states = legacy ? response.as<JsonArray>() : response["states"].as<JsonArray>();
+            assert(states.size() == REGIONS_COUNT && states[0] == gAlerts[0]);
+            if (!legacy) {
+                assert(response["alertsFresh"] == ready && response["alertsSource"] == "mqtt");
+                assert(response["wifiConnected"] == true && response["internetConnected"] == true);
+            }
+        }
+    }
+    puts("PASS HTTP: atomic alert snapshot, uninitialized map and legacy array");
 
     // Reusing the legacy parsing pool must preserve every field and migrate CRC.
     files = {{"/amcfg.json", expected}}; faults = {};

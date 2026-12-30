@@ -28,6 +28,7 @@ static bool gTryvohaSourceTime = false;
 int gTryvohaHttpStatus              = 0;
 unsigned long gLastFallbackSuccessAt = 0;
 static bool gFallbackLeaseValid = false;
+static uint32_t _fallbackGeneration = 0;
 uint32_t gFallbackRequests = 0;
 uint32_t gFallbackErrors = 0;
 int gFallbackHttpStatus = 0;
@@ -249,6 +250,8 @@ static bool _loadMqttSnapshot()
         gMqttAlerts[i] = v;
     }
     _rebuildEffectiveAlerts();
+    // A restored state is not a new transition. Show it at the retained level.
+    memset(gRegionStateChangedAt, 0, sizeof(gRegionStateChangedAt));
     gFetchOk = true;
     gMqttDataStale = true;
     gUsingFallbackSnapshot = true;
@@ -321,31 +324,17 @@ void _mqttCallback(char* topic, byte* payload, unsigned int length) {
         return;
     }
 
-    StaticJsonDocument<512> doc;
-    if (deserializeJson(doc, payload, length) || !doc.is<JsonArray>()) {
+    AlertState states[REGIONS_COUNT];
+    if (!fallbackContract::parseStates(reinterpret_cast<const char*>(payload), length, states, REGIONS_COUNT, true)) {
         gMqttPayloadErrors++;
         LOG_WARN(LOG_CAT_MQTT, "Invalid payload, expected 25 state codes (0..255)");
         return;
-    }
-
-    JsonArray arr = doc.as<JsonArray>();
-    if (arr.size() != REGIONS_COUNT) {
-        gMqttPayloadErrors++;
-        LOG_WARN(LOG_CAT_MQTT, "Incomplete state array: %u regions", (unsigned)arr.size());
-        return;
-    }
-    for (JsonVariantConst value : arr) {
-        if (!value.is<bool>() && !value.is<uint8_t>()) {
-            gMqttPayloadErrors++;
-            LOG_WARN(LOG_CAT_MQTT, "Invalid region state; retaining previous states");
-            return;
-        }
     }
     char eventTime[24];
     _formatLogClock(eventTime, sizeof(eventTime));
 
     for (int i = 0; i < REGIONS_COUNT; i++) {
-        const AlertState v = arr[i].is<bool>() ? (arr[i].as<bool>() ? 1 : 0) : arr[i].as<uint8_t>();
+        const AlertState v = states[i];
         if (v != gMqttAlerts[i]) {
             _mqttSnapshotDirty = true;
             LOG_INFO(LOG_CAT_MQTT, "Region '%s' -> state %u at %s",
@@ -362,12 +351,15 @@ void _mqttCallback(char* topic, byte* payload, unsigned int length) {
     gUsingFallbackSnapshot = false;
     gUsingHttpFallback = false;
     gUsingTryvohaFallback = false;
+    // Invalidate requests started before this live map. The socket may drop
+    // again before the worker returns, so checking connectivity is not enough.
+    ++_fallbackGeneration;
     gMqttMessagesReceived++;
     gLastMqttMessageAt = millis();
     _mqttHasLiveMessage = true;
     _mqttSnapshotDirty = _mqttSnapshotDirty || !_mqttSnapshotSaved;
     LOG_INFO(LOG_CAT_MQTT, "Received %d states%s",
-             (int)arr.size(), gAlertsChanged ? " (changed)" : "");
+             REGIONS_COUNT, gAlertsChanged ? " (changed)" : "");
 }
 
 bool _mqttConnect() {
@@ -502,13 +494,16 @@ bool _checkInternetConnection() {
     return ip[0] != 0;
 }
 
-void alertsFetch() {
+void alertsLoadSnapshotOnce() {
     if (!_mqttSnapshotLoadedOnce) {
         _mqttSnapshotLoadedOnce = true;
         _loadMqttSnapshot();
     }
+}
+
+void alertsFetch() {
+    alertsLoadSnapshotOnce();
     gInternetConnected = _checkInternetConnection();
-    _rebuildEffectiveAlerts();
 }
 
 void alertsReloadClientConfig() {
@@ -528,10 +523,7 @@ void alertsReloadClientConfig() {
 void alertsHandle() {
     unsigned long now = millis();
 
-    if (!_mqttSnapshotLoadedOnce) {
-        _mqttSnapshotLoadedOnce = true;
-        _loadMqttSnapshot();
-    }
+    alertsLoadSnapshotOnce();
     _mqttSnapshotTick(now);
 
     const unsigned long internetInterval = now < STARTUP_FAST_CHECK_WINDOW_MS
@@ -674,14 +666,15 @@ bool alertsMqttFresh(unsigned long now) {
 bool alertsDataFresh() {
     const unsigned long now = millis();
     return alertsMqttFresh(now) || (gUsingHttpFallback && gFallbackLeaseValid &&
-        (gUsingTryvohaFallback ? tryvoha::fresh(gTryvohaUpdatedAt, time(nullptr), gTryvohaSourceTime)
-                               : gConfig.fallbackUrl[0] != 0) &&
+        (fallbackContract::HTTPS_SUPPORTED && gUsingTryvohaFallback
+             ? tryvoha::fresh(gTryvohaUpdatedAt, time(nullptr), gTryvohaSourceTime)
+             : fallbackContract::enabled(gConfig.fallbackUrl)) &&
         now - gLastFallbackSuccessAt < fallbackContract::FRESH_MS);
 }
 
 const char *alertsDataSource() {
     if (gUsingFallbackSnapshot) return "saved";
-    if (gUsingTryvohaFallback) return "tryvoha";
+    if (fallbackContract::HTTPS_SUPPORTED && gUsingTryvohaFallback) return "tryvoha";
     if (gUsingHttpFallback) return "http";
     return _mqttHasLiveMessage ? "mqtt" : "none";
 }
@@ -689,7 +682,6 @@ const char *alertsDataSource() {
 void alertsFallbackTick() {
     static char configuredUrl[fallbackContract::URL_CAPACITY] = {};
     static char configuredToken[fallbackContract::TOKEN_CAPACITY] = {};
-    static uint32_t generation = 0;
     static unsigned long lastAttemptAt = 0, lastTryvohaAttemptAt = 0;
     static bool attempted = false, tryvohaAttempted = false, tryvohaFailed = false;
     const unsigned long now = millis();
@@ -698,14 +690,15 @@ void alertsFallbackTick() {
     if (strcmp(configuredUrl, gConfig.fallbackUrl) != 0 || strcmp(configuredToken, gConfig.fallbackToken) != 0) {
         snprintf(configuredUrl, sizeof(configuredUrl), "%s", gConfig.fallbackUrl);
         snprintf(configuredToken, sizeof(configuredToken), "%s", gConfig.fallbackToken);
-        ++generation;
+        ++_fallbackGeneration;
         if (!gUsingTryvohaFallback) gFallbackLeaseValid = false;
         attempted = false;
     }
     FallbackHttpResult response;
-    if (fallbackHttpTakeResult(response) && response.generation == generation &&
-        ((configuredUrl[0] && strcmp(response.url, configuredUrl) == 0) || strcmp(response.url, tryvoha::URL) == 0)) {
-        const bool isTryvoha = strcmp(response.url, tryvoha::URL) == 0;
+    if (fallbackHttpTakeResult(response) && response.generation == _fallbackGeneration &&
+        ((fallbackContract::enabled(configuredUrl) && strcmp(response.url, configuredUrl) == 0) ||
+         (fallbackContract::HTTPS_SUPPORTED && strcmp(response.url, tryvoha::URL) == 0))) {
+        const bool isTryvoha = fallbackContract::HTTPS_SUPPORTED && strcmp(response.url, tryvoha::URL) == 0;
         // A valid response can expire while queued for the main loop.
         if (isTryvoha && response.status == 200 &&
             !tryvoha::fresh(response.updatedAt, time(nullptr), response.sourceTime)) response.status = -1007;
@@ -740,6 +733,8 @@ void alertsFallbackTick() {
                 gLastFallbackSuccessAt = now;
                 gFallbackLeaseValid = true;
                 _mqttSnapshotDirty = _mqttSnapshotDirty || !_mqttSnapshotSaved;
+                // Render this map before another due GET can block the ESP8266.
+                return;
             }
         } else {
             ++gFallbackErrors;
@@ -748,18 +743,19 @@ void alertsFallbackTick() {
     }
     if (WiFi.status() != WL_CONNECTED || alertsMqttFresh(now) || fallbackHttpBusy()) return;
     // Probe the higher-priority source even while the custom URL is healthy.
-    if (!tryvohaAttempted || now - lastTryvohaAttemptAt >= fallbackContract::POLL_MS) {
+    if (fallbackContract::HTTPS_SUPPORTED &&
+        (!tryvohaAttempted || now - lastTryvohaAttemptAt >= fallbackContract::POLL_MS)) {
         tryvohaAttempted = true;
         lastTryvohaAttemptAt = now;
-        if (fallbackHttpStart(tryvoha::URL, "", generation)) ++gFallbackRequests;
+        if (fallbackHttpStart(tryvoha::URL, "", _fallbackGeneration)) ++gFallbackRequests;
         else { ++gFallbackErrors; tryvohaFailed = true; }
         return;
     }
-    if (tryvohaFailed && configuredUrl[0] &&
+    if ((!fallbackContract::HTTPS_SUPPORTED || tryvohaFailed) && fallbackContract::enabled(configuredUrl) &&
         (!attempted || now - lastAttemptAt >= fallbackContract::POLL_MS)) {
         attempted = true;
         lastAttemptAt = now;
-        if (fallbackHttpStart(configuredUrl, configuredToken, generation)) ++gFallbackRequests;
+        if (fallbackHttpStart(configuredUrl, configuredToken, _fallbackGeneration)) ++gFallbackRequests;
         else ++gFallbackErrors;
     }
 }

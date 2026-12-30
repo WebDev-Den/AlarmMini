@@ -9,6 +9,17 @@ constexpr size_t TOKEN_CAPACITY = 512;
 constexpr size_t BODY_CAPACITY = 256;
 constexpr uint32_t POLL_MS = 30000;
 constexpr uint32_t FRESH_MS = 90000;
+#if defined(ESP8266)
+constexpr bool HTTPS_SUPPORTED = false;
+#else
+constexpr bool HTTPS_SUPPORTED = true;
+#endif
+
+// Storage accepts both schemes for backup compatibility. Never downgrade a
+// saved HTTPS address or send its credentials through a plain TCP client.
+inline bool enabled(const char *url) {
+    return url && *url && (HTTPS_SUPPORTED || strncmp(url, "http://", 7) == 0);
+}
 
 inline bool validToken(const char *token) {
     if (!token) return true;
@@ -53,33 +64,47 @@ inline bool validUrl(const char *url) {
     return true;
 }
 
-inline void skipSpace(const char *&p) {
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+inline void skipSpace(const char *&p, const char *end) {
+    while (p != end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
 }
 
-// Parse a complete JSON array. Never partially apply a malformed snapshot.
-inline bool parseStates(const char *text, uint8_t *states, size_t count) {
+// MQTT payloads are length-delimited, not C strings. Require exactly one
+// complete array and allow legacy booleans only for the broker.
+inline bool parseStates(const char *text, size_t length, uint8_t *states, size_t count, bool allowBooleans) {
     if (!text || !states || count > 32) return false;
     uint8_t parsed[32] = {};
     const char *p = text;
-    skipSpace(p);
-    if (*p++ != '[') return false;
+    const char *end = text + length;
+    skipSpace(p, end);
+    if (p == end || *p++ != '[') return false;
     for (size_t i = 0; i < count; ++i) {
-        skipSpace(p);
-        if (*p < '0' || *p > '9') return false;
-        unsigned value = unsigned(*p++ - '0');
-        if (value == 0 && *p >= '0' && *p <= '9') return false;
-        while (*p >= '0' && *p <= '9') {
-            value = value * 10 + unsigned(*p++ - '0');
-            if (value > 255) return false;
+        skipSpace(p, end);
+        if (allowBooleans && end - p >= 4 && !memcmp(p, "true", 4)) {
+            parsed[i] = 1;
+            p += 4;
+        } else if (allowBooleans && end - p >= 5 && !memcmp(p, "false", 5)) {
+            parsed[i] = 0;
+            p += 5;
+        } else {
+            if (p == end || *p < '0' || *p > '9') return false;
+            unsigned value = unsigned(*p++ - '0');
+            if (value == 0 && p != end && *p >= '0' && *p <= '9') return false;
+            while (p != end && *p >= '0' && *p <= '9') {
+                value = value * 10 + unsigned(*p++ - '0');
+                if (value > 255) return false;
+            }
+            parsed[i] = uint8_t(value);
         }
-        parsed[i] = uint8_t(value);
-        skipSpace(p);
-        if (*p++ != (i + 1 == count ? ']' : ',')) return false;
+        skipSpace(p, end);
+        if (p == end || *p++ != (i + 1 == count ? ']' : ',')) return false;
     }
-    skipSpace(p);
-    if (*p) return false;
+    skipSpace(p, end);
+    if (p != end) return false;
     memcpy(states, parsed, count * sizeof(uint8_t));
     return true;
+}
+
+inline bool parseStates(const char *text, uint8_t *states, size_t count) {
+    return text && parseStates(text, strlen(text), states, count, false);
 }
 }

@@ -18,8 +18,9 @@ def main():
             (build / name).write_text('#include "storage_test_platform.h"\n')
         (build / 'storage_under_test.cpp').write_text(storage.replace(
             '#include "platform_compat.h"', '#include "storage_test_platform.h"'), encoding='utf-8')
-        # Skip the hardware-only info/diagnostics/scan implementations.
+        # Skip hardware-only info, diagnostics and the factory test.
         body = uart[uart.index('namespace uartcfg'):uart.index('inline String provisioningApSsidForUart')]
+        body += uart[uart.index('inline void sendWifiScan('):uart.index('inline void sendFactoryTest(')]
         body += uart[uart.index('inline void copyBounded'):]
         (build / 'uart_under_test.h').write_text(body, encoding='utf-8')
         includes = [build, tests, firmware / 'src', json_header.parent]

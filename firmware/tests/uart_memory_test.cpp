@@ -9,6 +9,13 @@ void loggerSetMask(uint16_t) {}
 void resetTraceSetStage(const char*, bool) {}
 void alertsReloadClientConfig() {}
 void startupRequestWifiConnect() {}
+static uint32_t scanRequest = 0;
+static bool startupScanBusy() { return scanRequest != 0; }
+static const char *startupRequestUsbScan(uint32_t id) {
+    if (scanRequest) return "scan_busy";
+    scanRequest = id;
+    return nullptr;
+}
 static int restarts = 0;
 void scheduleRestart(unsigned long ms) { assert(ms == 700); ++restarts; }
 namespace uartcfg {
@@ -22,6 +29,8 @@ struct Serial : Print {
     int available() { return int(input.size() - offset); }
     int read() { return uint8_t(input[offset++]); }
     using Print::write;
+    using Print::print;
+    void print(uint32_t id) { output += std::to_string(id); }
     size_t write(uint8_t value) override { output += char(value); return 1; }
     void println(const char *s = "") { output += s; output += '\n'; }
 } console;
@@ -31,11 +40,26 @@ struct HostString : std::string {
     void replace(const char *from, const char *to) { std::replace(begin(), end(), *from, *to); }
     operator const char*() const { return c_str(); }
 };
-#if defined(ESP32)
 using wifi_power_t = int;
-struct { bool setTxPower(int) { return true; } } radio;
-#define WiFi radio
+constexpr int ENC_TYPE_NONE = 7, WIFI_AUTH_OPEN = 0;
+struct {
+    bool setTxPower(int) { return true; }
+    HostString SSID(int i) {
+        if (!i) return "";
+        if (i == 1) return "bad\nline";
+        return i == 2 ? "Дім \"A\"" : "Cafe";
+    }
+    int RSSI(int i) { return -40 - i; }
+    int encryptionType(int i) {
+        if (i == 2) return 4;
+#if defined(ESP32)
+        return WIFI_AUTH_OPEN;
+#else
+        return ENC_TYPE_NONE;
 #endif
+    }
+} radio;
+#define WiFi radio
 
 static std::map<void*, size_t> live;
 static size_t allocations = 0;
@@ -256,6 +280,20 @@ static void checkAbort() {
     assert(restarts == before && files == saved);
 }
 int main() {
+    expect(R"({"cmd":"wifi_scan","id":42})", "wifi_scan");
+    assert(scanRequest == 42 && restarts == 0);
+    expect(R"({"cmd":"wifi_scan","id":43})", "wifi_scan", "scan_busy");
+    expect("cmd=wifi_scan", "wifi_scan", "invalid_id");
+    expect("cmd=factory_test", "factory_test", "scan_busy");
+    expect("factory:test", "factory:test", "scan_busy");
+    console.output.clear();
+    uartcfg::sendWifiScan(scanRequest, 4);
+    const std::string expectedScan = R"({"event":"wifi_scan","id":42,"networks":[{"ssid":"Дім \"A\"","rssi":-42,"open":false},{"ssid":"Cafe","rssi":-43,"open":true}]})" "\n";
+    assert(console.output == expectedScan);
+    console.output.clear();
+    uartcfg::sendWifiScan(scanRequest, -1);
+    assert(console.output == R"({"event":"wifi_scan","id":42,"error":"scan_failed","networks":[]})" "\n");
+    scanRequest = 0;
     static_assert(sizeof(void*) == 4, "Run with MCU-sized JSON slots");
     assert(storageInit());
     uartcfg::init();
@@ -282,5 +320,10 @@ int main() {
     checkLines();
     checkTransfer();
     checkAbort();
+#if defined(ESP8266)
+    const std::string originalUrl = gConfig.fallbackUrl;
+    expect(R"({"cmd":"fallback_set","url":"https://reserve.test/map"})", "fallback_set", "https_unsupported");
+    assert(originalUrl == gConfig.fallbackUrl);
+#endif
     std::puts("PASS UART RX: 6144-byte legacy/key-value/JSON save + reload, bounded lines, OOM, timeouts, errors, wipe");
 }

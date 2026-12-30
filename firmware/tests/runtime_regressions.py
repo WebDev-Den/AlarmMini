@@ -57,7 +57,7 @@ def main():
     body += "}\n"
     for name in ["countAssignedLeds", "assignedIndexForLed", "currentAlertColor", "currentClearColor",
                  "modeBrightnessLimit", "capColorForMode", "capColorForAnimation", "smoothstep01",
-                 "pulseAllowedForState", "fixedTransitionBrightness", "fixedAlertClearColor",
+                 "pulseAllowedForState", "fixedTransitionBrightness", "minimumAlertColor", "fixedAlertClearColor",
                  "retainedStateColorForLed", "renderAlertClearState"]:
         body += definition(leds, name) + "\n"
 
@@ -83,10 +83,18 @@ def main():
             compiler = shutil.which("g++") or shutil.which("clang++")
             if not compiler:
                 raise SystemExit("g++ or clang++ is required")
-            subprocess.run([compiler, "-m32", "-std=c++17", *[f"-I{p}" for p in include],
-                            str(tests / "runtime_regressions.cpp"), "-o", str(executable)], cwd=build, check=True)
+            command = [compiler, "-m32", "-std=c++17", *[f"-I{p}" for p in include],
+                       str(tests / "runtime_regressions.cpp"), "-o", str(executable)]
+            subprocess.run(command, cwd=build, check=True)
         subprocess.run([str(executable), "--mqtt"], cwd=build, check=True, timeout=15)
         subprocess.run([str(executable), *sys.argv[1:]], cwd=build, check=True)
+        if os.name == "nt":
+            command.insert(1, "/DESP8266")
+            script.write_text(f'@call "{candidates[-1]}" >nul\n@' + subprocess.list2cmdline(command) + "\n")
+            subprocess.run(["cmd", "/d", "/c", str(script)], cwd=build, check=True)
+        else:
+            subprocess.run([*command, "-DESP8266"], cwd=build, check=True)
+        subprocess.run([str(executable)], cwd=build, check=True, timeout=15)
 
 
 if __name__ == "__main__":
